@@ -127,22 +127,19 @@ class HolosPK:
 
         return rho
 
-    def drum_forcing(self, drum_angles, drum_action, time=1):
+    def drum_forcing(self, drum_angles, new_drum_angles, time=1):
         """Creates a list of interpolator functions for drum angles over a time step determined by time.
 
         Args:
             drum_angles (list): list of current drum angles, in degrees
-            drum_action (list): list of drum angle changes, in degrees
+            new_drum_angles (list): list of drum angles at the end of the step, in degrees (already clipped to physical limits)
             time (int, optional): duration of a single control step in seconds. Defaults to 1 second.
 
         Returns:
             list: a list of interpolator functions (functions of time)
         """
         drum_forcers = []
-        for i, drum_angle in enumerate(drum_angles):
-            new_angle = np.clip(
-                drum_angle + drum_action[i], 0, 180
-            ).item()  # can't go beyond limits
+        for drum_angle, new_angle in zip(drum_angles, new_drum_angles):
             drum_forcers.append(interp1d([0, time], [drum_angle, new_angle]))
 
         assert len(drum_forcers) == len(drum_angles)  # sanity check

@@ -399,3 +399,50 @@ def test_run_mcts_stop_at_first_failure(
     assert cost["n_failures"] == 1
     assert cost["first_failure_steps"] == cost["env_steps"]
     assert cost["iterations_run"] < iterations
+
+
+def test_run_mcts_max_env_steps(
+    bakery, dummy_model, failing_disturbance_dist, tmp_path
+):
+    import json
+
+    iterations, max_env_steps = 10**6, 20
+    run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=failing_disturbance_dist,
+        results_path=tmp_path,
+        threshold=0.5,
+        iterations=iterations,
+        percent=False,
+        max_env_steps=max_env_steps,
+        save_tree=False,
+    )
+    with open(tmp_path / "cost.json") as f:
+        cost = json.load(f)
+    with open(tmp_path / "config.json") as f:
+        config = json.load(f)
+
+    # the search stops after the iteration that reaches the budget, so it overshoots by at most one expansion
+    assert cost["env_steps"] >= max_env_steps
+    # one expansion is its own step plus 3 rollouts (the default n_rollouts) of at most runtime steps each
+    assert cost["env_steps"] <= max_env_steps + 1 + 3 * bakery.runtime
+    assert cost["iterations_run"] < iterations
+    assert config["max_env_steps"] == max_env_steps
+
+
+def test_run_mcts_no_failure_files(
+    bakery, dummy_model, failing_disturbance_dist, tmp_path
+):
+    run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=failing_disturbance_dist,
+        results_path=tmp_path,
+        threshold=0.5,
+        iterations=20,
+        percent=False,
+        save_tree=False,
+        save_failure_files=False,
+    )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.json", "cost.json"]

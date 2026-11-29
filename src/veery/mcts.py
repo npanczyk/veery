@@ -363,6 +363,7 @@ def save_config(
     seed,
     model_name=None,
     extra_config=None,
+    max_env_steps=None,
 ):
     """Saves the settings for an MCTS run to config.json in results_path.
 
@@ -378,6 +379,7 @@ def save_config(
         seed (int): Random seed for the run
         model_name (str, optional): Name of the model, e.g. the folder it was loaded from. Defaults to None, which uses the model's class name.
         extra_config (dict, optional): Any other run information to record (e.g. a profile name). Defaults to None.
+        max_env_steps (int, optional): Env step budget for the search. Defaults to None, meaning no step budget.
 
     Returns:
         dict: the saved config
@@ -401,6 +403,7 @@ def save_config(
         "threshold": threshold,
         "percent": percent,
         "iterations": iterations,
+        "max_env_steps": max_env_steps,
         "seed": seed,
         "hyperparams": hyperparams,
         "disturbance_dist": describe_distribution(disturbance_dist),
@@ -433,6 +436,8 @@ def run_MCTS(
     extra_config=None,
     stop_at_first_failure=False,
     save_tree=True,
+    max_env_steps=None,
+    save_failure_files=True,
 ):
     """Runs Monte Carlo Tree Search for number of defined iterations.
 
@@ -450,6 +455,8 @@ def run_MCTS(
         extra_config (dict, optional): Any other run information to record in config.json (e.g. {"profile": "test"}). Defaults to None.
         stop_at_first_failure (bool, optional): True to end the search as soon as a failure is found, e.g. when tuning hyperparameters on time to first failure. Defaults to False.
         save_tree (bool, optional): True to pickle the tree to tree.pkl. Defaults to True.
+        max_env_steps (int, optional): Env step budget. The search ends after the iteration that reaches it, so it can overshoot by up to one expansion's steps. Defaults to None, which only limits the search by iterations.
+        save_failure_files (bool, optional): True to save failures.csv and failure_sequences.pkl. Defaults to True.
 
     Returns:
         list: All nodes in the search tree, with the root at index 0
@@ -495,6 +502,7 @@ def run_MCTS(
         seed=seed,
         model_name=model_name,
         extra_config=extra_config,
+        max_env_steps=max_env_steps,
     )
 
     if seed is not None:
@@ -517,6 +525,8 @@ def run_MCTS(
         # extend records at most one failure, so this stops right after the first one
         if stop_at_first_failure and alg.cost.n_failures > 0:
             break
+        if max_env_steps is not None and alg.cost.env_steps >= max_env_steps:
+            break
     alg.cost.wall_time_s = time.perf_counter() - t0
 
     with open(f"{results_path}/cost.json", "w") as f:
@@ -530,6 +540,7 @@ def run_MCTS(
         except RecursionError:
             print("Recursion Error: Could not save tree!")
 
-    save_failures(tree, disturbance_dist, results_path)
+    if save_failure_files:
+        save_failures(tree, disturbance_dist, results_path)
 
     return tree

@@ -237,8 +237,10 @@ class HolosMulti(gym.Env):
         real_action = (
             descale(action, "dtheta") + disturbance.xa["dtheta"]
         ) * self.masks
+        # get the end-of-step drum angles, clipped to physical bounds
+        new_drum_angles = np.clip(self._drum_angles + real_action, 0, 180)
         # get the linearly interpolated function for the drums
-        drum_forcers = self.pke.drum_forcing(self._drum_angles, real_action)
+        drum_forcers = self.pke.drum_forcing(self._drum_angles, new_drum_angles)
         # update the environment state
         # solve PKE
         sol = solve_ivp(self.pke.reactor_dae, [0, 1], self.state, args=drum_forcers)
@@ -252,10 +254,7 @@ class HolosMulti(gym.Env):
         # get the next desired power from the profile
         self._pnext = self.profile(self.time + self.dt)
         # update the drum angles
-        self._drum_angles += real_action  # unscaled drum angles + real action
-        self._drum_angles = np.clip(
-            self._drum_angles, 0, 180
-        )  # makes sure action leaves drums within physical bounds
+        self._drum_angles = new_drum_angles
         # get the observation
         observation = self._get_observation(xo=disturbance.xo)
         # log the step in history
