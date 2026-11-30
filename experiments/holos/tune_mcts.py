@@ -26,7 +26,7 @@ from helpers import load_trained_model
 PROFILE = "test"
 MODEL_NAME = "exp__seed14"
 # replace with the threshold chosen by calibrate_threshold.py (0.03 fails ~64% of nominal rollouts)
-THRESHOLD = 0.03
+THRESHOLD = 0.05
 # current run_MCTS defaults, enqueued as the first trial so the tuned values can be compared against them
 BASELINE = {
     "c": 0.5,
@@ -353,7 +353,7 @@ def confirm(
 
 
 def pilot(
-    max_env_steps,
+    max_env_steps=190_000,
     threshold=THRESHOLD,
     seeds=(0, 1, 2),
     candidates=PILOT_CANDIDATES,
@@ -463,4 +463,5 @@ def main(
 
 
 if __name__ == "__main__":
-    main()
+    pilot()
+    # main()
