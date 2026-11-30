@@ -372,6 +372,9 @@ def test_run_mcts_cost(
     assert node_costs == sorted(node_costs)
     assert cost["n_failures"] == len(failures) > 0
     assert cost["first_failure_steps"] == failures["steps_to_find"].min()
+    assert cost["tree_size"] == len(tree)
+    assert cost["root_children"] == len(tree[0].children)
+    assert cost["max_depth"] == max(len(extract_path(n)) for n in tree)
 
 
 def test_run_mcts_stop_at_first_failure(

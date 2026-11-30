@@ -1,8 +1,10 @@
 """Tunes MCTS hyperparameters on the Holos test profile with Optuna, minimizing the number of environment steps it takes to find the first failure.
 
-Every seed gets the same env step budget, so a seed that finds no failure costs the same for every set of hyperparameters. The top trials are then rerun on held-out seeds, and the best of those is saved.
+Every seed gets the same env step budget, so a seed that finds no failure costs the same for every set of hyperparameters. The top trials are then rerun on held-out seeds next to naive sampling (direct falsification), and the best MCTS candidate is saved.
 
-Run from experiments/holos (load_trained_model uses relative paths). Change the settings by editing the defaults of main().
+pilot() runs a few hand-picked candidates first, to check the budget and how much the landscape changed after changing the threshold.
+
+Run from experiments/holos (load_trained_model uses relative paths). Change the settings by editing the defaults of main() and pilot().
 """
 
 import json
@@ -14,6 +16,7 @@ import optuna
 import pandas as pd
 from veery.fuzzing import DisturbanceDistribution
 from veery.mcts import run_MCTS
+from veery.naive import direct_falsify
 import disturbances
 import env
 import profiles
@@ -22,6 +25,7 @@ from helpers import load_trained_model
 # same setup as holos_tutorial.ipynb
 PROFILE = "test"
 MODEL_NAME = "exp__seed14"
+# replace with the threshold chosen by calibrate_threshold.py (0.03 fails ~64% of nominal rollouts)
 THRESHOLD = 0.03
 # current run_MCTS defaults, enqueued as the first trial so the tuned values can be compared against them
 BASELINE = {
@@ -32,25 +36,31 @@ BASELINE = {
     "max_children": 3,
     "n_rollouts": 3,
 }
-# trials 42 and 49 of the first study (mcts_ttff), the only ones that found failures
-WARM_STARTS = [
-    {
-        "c": 0.030731200864085876,
-        "k": 0.5863540007833532,
-        "alpha": 0.10224416142219787,
-        "lambda": 0.39053122898848586,
-        "max_children": 4,
+# winner of mcts_ttff_v2 (trial 24) at threshold 0.03. It never branches (k * N^alpha < 1), so c and lambda had no effect
+V2_BEST = {
+    "c": 0.03458060635906981,
+    "k": 0.31084396432771866,
+    "alpha": 0.039325461334666544,
+    "lambda": 0.9445802342993945,
+    "max_children": 9,
+    "n_rollouts": 1,
+}
+# the per-step disturbance loglikelihood is ~35 and robustness is ~0.01, so lambda above ~1e-3 drowns out robustness in the node score
+PILOT_CANDIDATES = {
+    "baseline": BASELINE,
+    "v2_best": V2_BEST,
+    "v2_best_lambda1e-4": {**V2_BEST, "lambda": 1e-4},
+    "v2_best_lambda0": {**V2_BEST, "lambda": 0},
+    "branching": {
+        "c": 0.05,
+        "k": 2,
+        "alpha": 0.5,
+        "lambda": 1e-5,
+        "max_children": 10,
         "n_rollouts": 1,
     },
-    {
-        "c": 0.0342010480893781,
-        "k": 0.5757963936655566,
-        "alpha": 0.1216198942704256,
-        "lambda": 0.686222519907392,
-        "max_children": 2,
-        "n_rollouts": 1,
-    },
-]
+}
+NAIVE = "naive"
 
 
 def make_disturbance_dist():
@@ -71,7 +81,14 @@ def make_disturbance_dist():
 
 
 def steps_to_first_failure(
-    hyperparams, seed, model, run_path, max_env_steps, no_fail_penalty, run_info
+    hyperparams,
+    seed,
+    model,
+    run_path,
+    threshold,
+    max_env_steps,
+    no_fail_penalty,
+    run_info,
 ):
     """Env steps one MCTS run takes to find its first failure.
 
@@ -80,12 +97,13 @@ def steps_to_first_failure(
         seed (int): Seed to run MCTS with
         model (sb3 model): Controller being falsified
         run_path (Path): Folder for this run's config.json and cost.json
+        threshold (float): Specification threshold, as a fractional deviation from the profile
         max_env_steps (int): Env step budget for the run
         no_fail_penalty (float): A run that finds no failure costs max_env_steps * no_fail_penalty
         run_info (dict): Extra run information recorded in config.json
 
     Returns:
-        tuple: (steps to the first failure, True if a failure was found)
+        tuple: (steps to the first failure, True if a failure was found, the run's cost.json as a dict)
     """
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
     run_MCTS(
@@ -93,7 +111,7 @@ def steps_to_first_failure(
         model=model,
         disturbance_dist=make_disturbance_dist(),
         results_path=run_path,
-        threshold=THRESHOLD,
+        threshold=threshold,
         # the step budget ends the search, so the iteration limit is never reached
         iterations=10**9,
         hyperparams=hyperparams,
@@ -109,18 +127,116 @@ def steps_to_first_failure(
     with open(run_path / "cost.json") as f:
         cost = json.load(f)
     if cost["first_failure_steps"] is not None:
-        return cost["first_failure_steps"], True
+        return cost["first_failure_steps"], True, cost
     # censored: we only know the first failure takes more than the budget, so penalize the miss
-    return max_env_steps * no_fail_penalty, False
+    return max_env_steps * no_fail_penalty, False, cost
 
 
-def objective(trial, model, results_path, max_env_steps, seeds, no_fail_penalty):
+def naive_steps_to_first_failure(
+    seed, model, threshold, max_env_steps, no_fail_penalty
+):
+    """Env steps naive sampling (direct falsification) takes to find its first failure, under the same budget and penalty as MCTS.
+
+    Args:
+        seed (int): Seed to sample with
+        model (sb3 model): Controller being falsified
+        threshold (float): Specification threshold, as a fractional deviation from the profile
+        max_env_steps (int): Env step budget for the run
+        no_fail_penalty (float): A run that finds no failure costs max_env_steps * no_fail_penalty
+
+    Returns:
+        tuple: (steps to the first failure, True if a failure was found, the run's cost as a dict)
+    """
+    _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
+    out = direct_falsify(
+        environment=env.HolosMulti(**testing_kwargs),
+        model=model,
+        disturbance_dist=make_disturbance_dist(),
+        # every rollout takes at least one step, so the budget ends sampling before m does
+        m=max_env_steps,
+        threshold=threshold,
+        percent=True,
+        seed=seed,
+        stop_at_first_failure=True,
+        max_env_steps=max_env_steps,
+    )
+    cost = out["cost"]
+    if cost["first_failure_steps"] is not None:
+        return cost["first_failure_steps"], True, cost
+    return max_env_steps * no_fail_penalty, False, cost
+
+
+def evaluate(
+    candidates,
+    model,
+    results_path,
+    threshold,
+    max_env_steps,
+    seeds,
+    no_fail_penalty,
+):
+    """Runs each candidate, plus naive sampling, on every seed.
+
+    Args:
+        candidates (dict): Name to MCTS hyperparameters
+        model (sb3 model): Controller being falsified
+        results_path (Path): Folder for the runs' config.json and cost.json
+        threshold (float): Specification threshold, as a fractional deviation from the profile
+        max_env_steps (int): Env step budget per seed
+        seeds (tuple): Seeds to run each candidate with
+        no_fail_penalty (float): A seed that finds no failure costs max_env_steps * no_fail_penalty
+
+    Returns:
+        pd.DataFrame: one row per candidate (naive sampling's is named "naive"), best first
+    """
+    rows = []
+    for name, hyperparams in {**candidates, NAIVE: None}.items():
+        steps, n_found, depths, root_children = [], 0, [], []
+        for seed in seeds:
+            if name == NAIVE:
+                s, found, cost = naive_steps_to_first_failure(
+                    seed, model, threshold, max_env_steps, no_fail_penalty
+                )
+            else:
+                s, found, cost = steps_to_first_failure(
+                    hyperparams,
+                    seed,
+                    model,
+                    run_path=results_path / name / f"seed_{seed}",
+                    threshold=threshold,
+                    max_env_steps=max_env_steps,
+                    no_fail_penalty=no_fail_penalty,
+                    run_info={"candidate": name},
+                )
+                depths.append(cost["max_depth"])
+                root_children.append(cost["root_children"])
+            steps.append(s)
+            n_found += found
+        rows.append(
+            {
+                "candidate": name,
+                "mean_steps_to_first_failure": float(np.mean(steps)),
+                "median_steps_to_first_failure": float(np.median(steps)),
+                "frac_found": n_found / len(seeds),
+                "steps_per_seed": steps,
+                "max_depth_per_seed": depths,
+                "root_children_per_seed": root_children,
+                "hyperparams": hyperparams,
+            }
+        )
+    return pd.DataFrame(rows).sort_values("mean_steps_to_first_failure")
+
+
+def objective(
+    trial, model, results_path, threshold, max_env_steps, seeds, no_fail_penalty
+):
     """Mean env steps to the first failure over seeds for one set of hyperparameters.
 
     Args:
         trial (optuna.Trial): Trial that suggests the hyperparameters
         model (sb3 model): Controller being falsified
         results_path (Path): Folder for this study's MCTS results
+        threshold (float): Specification threshold, as a fractional deviation from the profile
         max_env_steps (int): Env step budget per seed
         seeds (tuple): Seeds to run MCTS with
         no_fail_penalty (float): A seed that finds no failure costs max_env_steps * no_fail_penalty
@@ -129,31 +245,38 @@ def objective(trial, model, results_path, max_env_steps, seeds, no_fail_penalty)
         float: mean env steps to the first failure
     """
     hyperparams = {
-        "c": trial.suggest_float("c", 1e-3, 1, log=True),
-        "k": trial.suggest_float("k", 0.1, 2),
-        "alpha": trial.suggest_float("alpha", 0.01, 0.5),
-        # uniform so the likelihood term can be turned off (lambda = 0)
-        "lambda": trial.suggest_float("lambda", 0, 1),
-        "max_children": trial.suggest_int("max_children", 2, 10),
+        # Q is on the robustness scale (~0.01), so c can be small
+        "c": trial.suggest_float("c", 1e-4, 1, log=True),
+        "k": trial.suggest_float("k", 0.1, 3),
+        "alpha": trial.suggest_float("alpha", 0.01, 0.7),
+        # 1e-7 * ~35 (per-step loglikelihood) is ~0, so the low end turns the likelihood term off
+        "lambda": trial.suggest_float("lambda", 1e-7, 1e-2, log=True),
+        "max_children": trial.suggest_int("max_children", 2, 15),
         "n_rollouts": trial.suggest_int("n_rollouts", 1, 3),
     }
 
-    steps, n_found = [], 0
+    steps, n_found, depths, root_children = [], 0, [], []
     for i, seed in enumerate(seeds):
-        s, found = steps_to_first_failure(
+        s, found, cost = steps_to_first_failure(
             hyperparams,
             seed,
             model,
             run_path=results_path / f"trial_{trial.number}" / f"seed_{seed}",
+            threshold=threshold,
             max_env_steps=max_env_steps,
             no_fail_penalty=no_fail_penalty,
             run_info={"trial": trial.number},
         )
         steps.append(s)
         n_found += found
+        depths.append(cost["max_depth"])
+        root_children.append(cost["root_children"])
         trial.set_user_attr("steps_per_seed", steps)
         trial.set_user_attr("n_found", n_found)
         trial.set_user_attr("frac_found", n_found / len(steps))
+        # tree shape shows whether the search branches or just walks one path
+        trial.set_user_attr("max_depth_per_seed", depths)
+        trial.set_user_attr("root_children_per_seed", root_children)
         # every miss costs the same, so the running mean is comparable across trials and can be pruned on
         trial.report(float(np.mean(steps)), step=i)
         if trial.should_prune():
@@ -166,17 +289,19 @@ def confirm(
     study,
     model,
     results_path,
+    threshold,
     max_env_steps,
     seeds,
     no_fail_penalty,
     n_top=5,
 ):
-    """Reruns the top trials and the baseline on held-out seeds and saves the best to best_hyperparams.json.
+    """Reruns the top trials, the baseline, and naive sampling on held-out seeds and saves the best MCTS candidate to best_hyperparams.json.
 
     Args:
         study (optuna.Study): Finished study
         model (sb3 model): Controller being falsified
         results_path (Path): Folder for this study's results
+        threshold (float): Specification threshold, as a fractional deviation from the profile
         max_env_steps (int): Env step budget per seed
         seeds (tuple): Held-out seeds, not used by the study
         no_fail_penalty (float): A seed that finds no failure costs max_env_steps * no_fail_penalty
@@ -192,34 +317,18 @@ def confirm(
     if BASELINE not in candidates.values():
         candidates["baseline"] = BASELINE
 
-    rows = []
-    for name, hyperparams in candidates.items():
-        steps, n_found = [], 0
-        for seed in seeds:
-            s, found = steps_to_first_failure(
-                hyperparams,
-                seed,
-                model,
-                run_path=results_path / "confirm" / name / f"seed_{seed}",
-                max_env_steps=max_env_steps,
-                no_fail_penalty=no_fail_penalty,
-                run_info={"confirm": name},
-            )
-            steps.append(s)
-            n_found += found
-        rows.append(
-            {
-                "candidate": name,
-                "mean_steps_to_first_failure": float(np.mean(steps)),
-                "frac_found": n_found / len(seeds),
-                "steps_per_seed": steps,
-                "hyperparams": hyperparams,
-            }
-        )
-
-    df = pd.DataFrame(rows).sort_values("mean_steps_to_first_failure")
+    df = evaluate(
+        candidates,
+        model,
+        results_path / "confirm",
+        threshold=threshold,
+        max_env_steps=max_env_steps,
+        seeds=seeds,
+        no_fail_penalty=no_fail_penalty,
+    )
     df.to_csv(results_path / "confirm.csv", index=False)
-    best = df.iloc[0]
+    best = df[df["candidate"] != NAIVE].iloc[0]
+    naive = df[df["candidate"] == NAIVE].iloc[0]
     with open(results_path / "best_hyperparams.json", "w") as f:
         json.dump(
             {
@@ -228,6 +337,12 @@ def confirm(
                 "mean_steps_to_first_failure": best["mean_steps_to_first_failure"],
                 "frac_found": best["frac_found"],
                 "steps_per_seed": best["steps_per_seed"],
+                "naive_mean_steps_to_first_failure": naive[
+                    "mean_steps_to_first_failure"
+                ],
+                "speedup_over_naive": naive["mean_steps_to_first_failure"]
+                / best["mean_steps_to_first_failure"],
+                "threshold": threshold,
                 "max_env_steps": max_env_steps,
                 "seeds": list(seeds),
             },
@@ -237,23 +352,64 @@ def confirm(
     return df
 
 
+def pilot(
+    max_env_steps,
+    threshold=THRESHOLD,
+    seeds=(0, 1, 2),
+    candidates=PILOT_CANDIDATES,
+    no_fail_penalty=2,
+    name="pilot",
+):
+    """Runs hand-picked candidates and naive sampling before a study, and saves results/tuning/<name>.csv.
+
+    Args:
+        max_env_steps (int): Env step budget per seed, e.g. 3x naive sampling's expected steps to first failure
+        threshold (float, optional): Specification threshold. Defaults to THRESHOLD.
+        seeds (tuple, optional): Seeds to run each candidate with. Defaults to (0, 1, 2).
+        candidates (dict, optional): Name to MCTS hyperparameters. Defaults to PILOT_CANDIDATES.
+        no_fail_penalty (float, optional): A seed that finds no failure costs max_env_steps * no_fail_penalty. Defaults to 2.
+        name (str, optional): Name of the results folder and csv. Defaults to "pilot".
+
+    Returns:
+        pd.DataFrame: one row per candidate, best first
+    """
+    results_path = Path("results/tuning") / name
+    results_path.mkdir(parents=True, exist_ok=True)
+    df = evaluate(
+        candidates,
+        load_trained_model(MODEL_NAME),
+        results_path,
+        threshold=threshold,
+        max_env_steps=max_env_steps,
+        seeds=seeds,
+        no_fail_penalty=no_fail_penalty,
+    )
+    df.to_csv(results_path.with_suffix(".csv"), index=False)
+    print(df.drop(columns="hyperparams").to_string())
+    return df
+
+
 def main(
     n_trials=100,
     max_env_steps=150_000,
+    threshold=THRESHOLD,
     seeds=(0, 1, 2, 3, 4),
     confirm_seeds=tuple(range(100, 110)),
-    study_name="mcts_ttff_v2",
+    study_name="mcts_ttff_v3",
     no_fail_penalty=2,
+    warm_starts=(),
 ):
-    """Runs (or resumes) an Optuna study, confirms the top trials on held-out seeds, and saves trials.csv, confirm.csv, and best_hyperparams.json to results/tuning/<study_name>.
+    """Runs (or resumes) an Optuna study, confirms the top trials on held-out seeds next to naive sampling, and saves trials.csv, confirm.csv, and best_hyperparams.json to results/tuning/<study_name>.
 
     Args:
         n_trials (int, optional): Number of trials to add to the study. Defaults to 100.
         max_env_steps (int, optional): Env step budget per seed. Defaults to 150_000.
+        threshold (float, optional): Specification threshold. Defaults to THRESHOLD.
         seeds (tuple, optional): Seeds each trial runs MCTS with. Defaults to (0, 1, 2, 3, 4).
         confirm_seeds (tuple, optional): Held-out seeds the top trials are rerun on. Defaults to 100-109.
-        study_name (str, optional): Name of the study and its results folder. Defaults to "mcts_ttff_v2".
+        study_name (str, optional): Name of the study and its results folder. Defaults to "mcts_ttff_v3".
         no_fail_penalty (float, optional): A seed that finds no failure costs max_env_steps * no_fail_penalty. Defaults to 2.
+        warm_starts (tuple, optional): Extra hyperparameter dicts to enqueue in a new study, e.g. the best pilot candidate. Defaults to ().
 
     Returns:
         optuna.Study: the finished study
@@ -274,7 +430,7 @@ def main(
     )
     # only enqueue for a new study, otherwise resuming would rerun them
     if len(study.trials) == 0:
-        for params in [BASELINE, *WARM_STARTS]:
+        for params in [BASELINE, {**V2_BEST, "lambda": 1e-4}, *warm_starts]:
             study.enqueue_trial(params)
 
     model = load_trained_model(MODEL_NAME)
@@ -283,6 +439,7 @@ def main(
             objective,
             model=model,
             results_path=results_path,
+            threshold=threshold,
             max_env_steps=max_env_steps,
             seeds=seeds,
             no_fail_penalty=no_fail_penalty,
@@ -295,12 +452,13 @@ def main(
         study,
         model,
         results_path,
+        threshold=threshold,
         max_env_steps=max_env_steps,
         seeds=confirm_seeds,
         no_fail_penalty=no_fail_penalty,
     )
-    print(df[["candidate", "mean_steps_to_first_failure", "frac_found"]].to_string())
-    print(f"Best hyperparams: {df.iloc[0]['hyperparams']}")
+    print(df.drop(columns="hyperparams").to_string())
+    print(f"Best hyperparams: {df[df['candidate'] != NAIVE].iloc[0]['hyperparams']}")
     return study
 
 

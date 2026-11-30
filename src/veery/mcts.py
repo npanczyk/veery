@@ -529,8 +529,18 @@ def run_MCTS(
             break
     alg.cost.wall_time_s = time.perf_counter() - t0
 
+    # tree shape, e.g. a search that never branches has root_children == 1 and max_depth == tree_size - 1
+    tree_shape = {
+        "tree_size": len(tree),
+        "max_depth": max(len(extract_path(n)) for n in tree),
+        "root_children": len(tree[0].children),
+    }
     with open(f"{results_path}/cost.json", "w") as f:
-        json.dump({**vars(alg.cost), "iterations_run": iterations_run}, f, indent=4)
+        json.dump(
+            {**vars(alg.cost), "iterations_run": iterations_run, **tree_shape},
+            f,
+            indent=4,
+        )
 
     # pickle the tree object
     if save_tree:

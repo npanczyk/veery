@@ -16,8 +16,10 @@ def direct_falsify(
     percent=True,
     get_history=None,
     seed=None,
+    stop_at_first_failure=False,
+    max_env_steps=None,
 ):
-    """Runs m rollouts with disturbances sampled from the nominal distribution and checks each against the specification. A rollout ends at the first step that violates the specification.
+    """Runs up to m rollouts with disturbances sampled from the nominal distribution and checks each against the specification. A rollout ends at the first step that violates the specification.
 
     Args:
         environment (object): environment implementing reset, get_snapshot, step, and state_robustness (same interface MCTS uses)
@@ -28,9 +30,11 @@ def direct_falsify(
         percent (bool, optional): True if threshold is a fractional deviation from the profile, False for a flat deviation. Defaults to True.
         get_history (function, optional): takes the environment after each rollout and returns what to keep as that rollout's history (e.g. lambda env: env.render(save=False)). Defaults to None, which keeps no histories.
         seed (int, optional): seeds the disturbance distribution and the environment's first reset (environment.reset(seed=seed)), so the same seed gives the same m rollouts. Defaults to None, which leaves both unseeded.
+        stop_at_first_failure (bool, optional): True to stop after the first failing rollout, e.g. when comparing time to first failure with MCTS. Defaults to False.
+        max_env_steps (int, optional): Env step budget. Sampling stops after the rollout that reaches it, so it can overshoot by up to one rollout. Defaults to None, which only limits sampling by m.
 
     Returns:
-        dict:
+        dict: arrays have one entry per rollout run, which is fewer than m if sampling stopped early
             "passed" (np.ndarray[bool]): True where the rollout passed the specification
             "robustness" (np.ndarray[float]): minimum robustness over each rollout (for failures, the robustness at the failing step)
             "loglikelihoods" (np.ndarray[float]): log-likelihood of each rollout's disturbances, up to and including the failing step
@@ -84,7 +88,16 @@ def direct_falsify(
         disturbances.append(xs)
         if get_history is not None:
             histories.append(get_history(environment))
+        if stop_at_first_failure and cost.n_failures > 0:
+            break
+        if max_env_steps is not None and cost.env_steps >= max_env_steps:
+            break
     cost.wall_time_s = time.perf_counter() - t0
+
+    # drop the slots of rollouts that never ran
+    n_run = cost.rollouts
+    rhos, loglikelihoods = rhos[:n_run], loglikelihoods[:n_run]
+    cumulative_steps = cumulative_steps[:n_run]
 
     # a rollout fails if its robustness is not positive, the same as check_spec
     passed = rhos > 0
@@ -97,7 +110,7 @@ def direct_falsify(
         "disturbances": disturbances,
         "histories": histories,
         "p_fail": float(prob_fail),
-        "std_err": float(np.sqrt(prob_fail * (1 - prob_fail) / m)),
+        "std_err": float(np.sqrt(prob_fail * (1 - prob_fail) / n_run)),
         "cost": vars(cost),
         "cumulative_steps": cumulative_steps,
     }
