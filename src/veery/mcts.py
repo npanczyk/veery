@@ -97,6 +97,7 @@ class MCTS:
         percent=True,
         n_rollouts=3,
         horizon=20,
+        aggregate="min",
     ):
         self.c = c  # exploration constant
         self.k = k  # progressive widening constant
@@ -113,6 +114,9 @@ class MCTS:
         self.percent = percent  # whether threshold is a fractional or flat deviation
         self.n_rollouts = n_rollouts  # number of rollouts used to score each new node
         self.horizon = horizon  # max steps per scoring rollout (None runs to the end of the episode)
+        if aggregate not in ("min", "mean"):
+            raise ValueError(f'aggregate must be "min" or "mean", not {aggregate!r}')
+        self.aggregate = aggregate  # how the rollouts' robustness is combined into Q
         self.cost = CostTracker()
 
     def initialize_tree(self, seed=None):
@@ -151,20 +155,24 @@ class MCTS:
             node = selected_child
         return node
 
-    def score(self, snapshot, x, path_rho, rollout_seed=None):
-        """Scoring function to return Q for a node: the minimum robustness over the path and self.n_rollouts rollouts of at most self.horizon steps, minus the weighted loglikelihood of the disturbance
+    def score(self, snapshot, x, step_rho, rollout_seed=None):
+        """Scoring function to return Q for a node from self.n_rollouts rollouts of at most self.horizon steps, minus the weighted loglikelihood of the disturbance.
+
+        Each rollout's robustness covers the node's own step and the rollout. With self.aggregate == "min", Q is the worst of them, i.e. how close the node gets to failure in any rollout. With "mean", Q is their average, which is less noisy when n_rollouts > 1. Either way, a node whose own step fails scores below 0.
+
+        Q only measures the margin from the node onward. The path before it is left out: a non-terminal node's path robustness is positive, so it says nothing about whether a failure is reachable from here, and as a running minimum it would give siblings the same Q.
 
         Args:
             snapshot (dict): Snapshot of environment state from env.get_snapshot()
             x (Disturbance): Disturbance that led to node of interest
-            path_rho (float): Minimum robustness along the path to the node
+            step_rho (float): Robustness of the step that created the node
             rollout_seed (int, optional): The parent's rollout seed, so siblings' rollouts see the same disturbances (common random numbers). Defaults to None, which samples rollouts from the main stream.
 
         Returns:
             float: Q value for a node
         """
 
-        rho_list = [path_rho]
+        rho_list = []
         for i in range(self.n_rollouts):
             with common_random_numbers(self.disturbance_dist, rollout_seed, i):
                 actual, desired = self.environment.rollout_from_snapshot(
@@ -176,16 +184,27 @@ class MCTS:
             # actual has one entry per step, so this counts the rollout's steps exactly
             self.cost.env_steps += len(actual)
             self.cost.rollouts += 1
+            # the robustness of the trajectory from the node: its own step, then the rollout
             rho_list.append(
-                robustness(actual, desired, self.threshold, percent=self.percent)
+                min(
+                    step_rho,
+                    robustness(actual, desired, self.threshold, percent=self.percent),
+                )
             )
 
-        # the node is as close to failure as the worst of its path and rollouts, which is what matters for finding failures
-        min_rho = np.min(np.array(rho_list))
+        if not rho_list:
+            # no rollouts, so the node's own step is all there is to score
+            rho = step_rho
+        elif self.aggregate == "min":
+            # how close the node gets to failure in any rollout
+            rho = np.min(np.array(rho_list))
+        else:
+            # average over rollouts, so more rollouts reduce the noise in Q
+            rho = np.mean(np.array(rho_list))
 
         # loglikelihood of the disturbance, summed over all three components (xo, xa, xs)
         ll = np.sum(self.disturbance_dist.logpdf(x))
-        return min_rho - self.lam * ll
+        return rho - self.lam * ll
 
 
 class Node:
@@ -268,11 +287,11 @@ class Node:
 
         # drawn from the main stream before scoring, so it doesn't depend on the scoring rollouts
         child_rollout_seed = draw_rollout_seed(alg.disturbance_dist)
-        # score the node, with the same rollout disturbances as its siblings
+        # score the node from its own step onward, with the same rollout disturbances as its siblings
         q = alg.score(
             snapshot=snapshot,
             x=x,
-            path_rho=child_path_rho,
+            step_rho=rho_step,
             rollout_seed=self.rollout_seed,
         )
         child_node = Node(
@@ -501,7 +520,7 @@ def run_MCTS(
         results_path (str): Folder where tree.pkl, failures.csv, failure_sequences.pkl, and cost.json are saved
         threshold (float): Specification threshold, as a deviation from the profile
         iterations (int, optional): Number of MCTS iterations (k_max). Defaults to 100.
-        hyperparams (dict, optional): MCTS hyperparameters with keys "c", "k", "alpha", "lambda", "max_children", and optionally "n_rollouts" (rollouts per node score, defaults to 3) and "horizon" (max steps per scoring rollout, defaults to 20; None runs to the end of the episode). Defaults to None, which uses c=0.5, k=1, alpha=0.25, lambda=0.01, max_children=3.
+        hyperparams (dict, optional): MCTS hyperparameters with keys "c", "k", "alpha", "lambda", "max_children", and optionally "n_rollouts" (rollouts per node score, defaults to 3) and "horizon" (max steps per scoring rollout, defaults to 20; None runs to the end of the episode), and "aggregate" ("min" or "mean" of the rollouts' robustness for Q, defaults to "min"). Defaults to None, which uses c=0.5, k=1, alpha=0.25, lambda=0.01, max_children=3.
         percent (bool, optional): True if threshold is a fractional deviation from the profile, False if it is a flat deviation. Defaults to True.
         seed (int, optional): Seeds the disturbance distribution and the environment reset (environment.reset(seed=seed)), so the same seed gives the same tree. Defaults to None, which leaves both unseeded.
         model_name (str, optional): Name of the model recorded in config.json. Defaults to None, which uses the model's class name.
@@ -541,6 +560,7 @@ def run_MCTS(
         percent=percent,
         n_rollouts=hyperparams.get("n_rollouts", 3),
         horizon=hyperparams.get("horizon", 20),
+        aggregate=hyperparams.get("aggregate", "min"),
     )
 
     # save the run settings before searching, so they're there even if the run crashes
@@ -556,6 +576,7 @@ def run_MCTS(
             **hyperparams,
             "n_rollouts": alg.n_rollouts,
             "horizon": alg.horizon,
+            "aggregate": alg.aggregate,
         },
         percent=percent,
         seed=seed,

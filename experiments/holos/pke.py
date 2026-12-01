@@ -63,7 +63,7 @@ class HolosPK:
             795.47  # inlet temp, computed to make initial conditions at steady state
         )
         self.T_out = 1106  # outlet temp, sooyoung's code
-        self.Tc0 = 814.35  # initial cladding temp, computed to make initial conditions at steady state
+        self.Tc0 = 814.35  # initial coolant temp, computed to make initial conditions at steady state
         self.K_fm = 1.17e6  # W/K heat transfer coefficient fuel to moderator
         self.K_mc = 2.16e5  # W/K heat transfer coefficient moderator to coolant
         self.M_dot = 17.5  # kg/s, mass flow rate

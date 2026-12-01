@@ -272,9 +272,56 @@ def test_score_min_over_rollouts(mcts_alg, monkeypatch):
         ),
     )
     snap = mcts_alg.environment.get_snapshot()
-    score = mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1)
-    # the worst rollout (rho = 2 - 1.5) beats the path (rho = 1), and the mean would be 1
+    score = mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1)
+    # the worst rollout (rho = 2 - 1.5) beats the node's step (rho = 1), and the mean would be 1
     assert score == pytest.approx(0.5 - 0.01 * (-3))
+
+
+def test_score_mean_over_rollouts(mcts_alg, monkeypatch):
+    # same scripted rollouts as test_score_min_over_rollouts: rho = 2, 0.5, 1.5 (threshold 2)
+    deviations = iter([0, 1.5, 0.5])
+    monkeypatch.setattr(
+        mcts_alg.environment,
+        "rollout_from_snapshot",
+        lambda model, snap, disturbance_distribution, horizon=None: (
+            [1 + next(deviations)],
+            [1],
+        ),
+    )
+    mcts_alg.aggregate = "mean"
+    snap = mcts_alg.environment.get_snapshot()
+    score = mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1)
+    # each rollout's trajectory includes the node's step (rho = 1), so the mean is over 1, 0.5, and 1
+    assert score == pytest.approx(2.5 / 3 - 0.01 * (-3))
+
+
+def test_mcts_invalid_aggregate(bakery, dummy_model, dummy_disturbance_dist):
+    with pytest.raises(ValueError):
+        MCTS(
+            c=0.5,
+            k=1,
+            alpha=0.25,
+            lam=0.01,
+            max_children=3,
+            disturbance_dist=dummy_disturbance_dist,
+            k_max=10,
+            environment=bakery,
+            model=dummy_model,
+            threshold=2,
+            aggregate="median",
+        )
+
+
+def test_score_ignores_path_history(mcts_alg):
+    tree = mcts_alg.initialize_tree()
+    # a past close call that the child's own step and rollouts never get near
+    tree[0].path_rho = 0.1
+    tree[0].extend(mcts_alg, tree)
+    child = tree[-1]
+    # the nominal step and rollouts stay on the order (rho = threshold 2), so Q ignores the parent's 0.1
+    assert child.Q == pytest.approx(2 - 0.01 * (-3))
+    # the history is still tracked for failure detection
+    assert child.path_rho == 0.1
 
 
 class RngDisturbanceDistribution:
@@ -308,10 +355,10 @@ def test_common_random_numbers(mcts_alg, monkeypatch):
     main_state = dist.rng.bit_generator.state
 
     # two siblings share their parent's rollout seed
-    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=123)
-    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=123)
+    mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1, rollout_seed=123)
+    mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1, rollout_seed=123)
     # a node with a different parent
-    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=456)
+    mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1, rollout_seed=456)
 
     # rollout i of each sibling sees the same disturbances, and the two rollouts differ from each other
     assert seen[0:2] == seen[2:4]
@@ -568,6 +615,7 @@ def test_run_mcts_config_records_defaults(
         config = json.load(f)
     assert config["hyperparams"]["horizon"] == 20
     assert config["hyperparams"]["n_rollouts"] == 3
+    assert config["hyperparams"]["aggregate"] == "min"
 
 
 def test_run_mcts_no_failure_files(
