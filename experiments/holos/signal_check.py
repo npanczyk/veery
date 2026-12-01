@@ -7,7 +7,9 @@ At each depth, a parent node is reached by nominal steps, n_children children ar
     rank_agreement: how often a pair of siblings is ordered the same way across the repetitions where they differ (0.5 is a coin flip, 1 is always consistent)
     tie_fraction: fraction of sibling comparisons where both get exactly the same Q, which gives the search nothing to go on
 
-main() saves signal_check.csv and sibling_scores.npz to a run folder (results/signal_check/rollouts_only by default, scored by the current MCTS.score). plot_signal_check() overlays runs: by default the current score and the earlier one that also took the path's minimum robustness (results/signal_check/path_and_rollouts, an actuator noise sweep), at the same actuator noise, and saves the figures to results/signal_check.
+main() saves signal_check.csv and sibling_scores.npz to a run folder (results/signal_check/base by default: the tuning setup with actuator noise and no state noise) and draws its figures there. check_state_noise() runs main() for several noise levels on one state variable (e.g. coolant temperature) and overlays them on the base run in results/signal_check/<variable>. plot_signal_check() redraws an overlay from saved runs.
+
+Runs on the pke.py model before the fuel heat balance fix are archived in results/pre_pkefix/signal_check.
 
 Run from experiments/holos (load_trained_model uses relative paths). Change the settings by editing the defaults of main().
 """
@@ -38,15 +40,11 @@ SCORE = "rollouts only"
 TIE_TOLERANCE = 1e-5
 INK = "#0b0b0b"
 MUTED_INK = "#52514e"
-# runs overlaid by plot_signal_check: (label, folder, color). The earlier score is the gray reference
-RUNS = [
-    ("path + rollouts (earlier score)", RESULTS_PATH / "path_and_rollouts", MUTED_INK),
-    ("min of 1 rollout", RESULTS_PATH / "rollouts_only", "#2a78d6"),
-    # same method with more rollouts: a darker step of the same blue
-    ("min of 3 rollouts", RESULTS_PATH / "rollouts_only_3", "#104281"),
-    # a different aggregation: the next categorical hue
-    ("mean of 3 rollouts", RESULTS_PATH / "rollouts_only_3_mean", "#eb6834"),
-]
+# the run main() saves by default: the tuning setup (FIXED) with actuator noise and no state noise.
+# Runs on the pke.py model before the fuel heat balance fix are archived in results/pre_pkefix/signal_check
+BASE_PATH = RESULTS_PATH / "base"
+# runs overlaid by plot_signal_check by default: (label, folder, color)
+RUNS = [("no state noise", BASE_PATH, MUTED_INK)]
 
 
 def advance(alg, snap, path_rho, n_steps):
@@ -154,12 +152,16 @@ def signal_at_depth(alg, root_snap, depth, n_children, n_reps, crn, seed):
     return summary, q
 
 
-def scores_key(sigma, crn, seed, depth, sigma_nr=0):
+def state_noise_label(state_sigmas):
+    """Short label for the state noise of a run, e.g. "Tc2" for {"Tc": 2}, or "" for none."""
+    return "_".join(f"{k}{float(v):g}" for k, v in sorted((state_sigmas or {}).items()) if v)
+
+
+def scores_key(sigma, crn, seed, depth, state_label=""):
     """Key of a score matrix in sibling_scores.npz."""
     # :g so the key is the same whether sigma comes back from the csv as 0.0 or was passed as 0
     key = f"sigma{float(sigma):g}_crn{int(crn)}_seed{int(seed)}_depth{int(depth)}"
-    # runs without neutron density noise keep the keys they were saved with before sigma_nr existed
-    return key + (f"_nr{float(sigma_nr):g}" if sigma_nr else "")
+    return key + (f"_{state_label}" if state_label else "")
 
 
 def sigma_label(sigma):
@@ -295,7 +297,7 @@ def plot_crn_noise_reduction(df, colors, results_path):
     plt.close(fig)
 
 
-def plot_sibling_scores(scores, sigma, colors, depth, seed, results_path, sigma_nrs=None):
+def plot_sibling_scores(scores, sigma, colors, depth, seed, results_path, state_labels=None):
     """Raw sibling scores at one depth for each run: one gray line per repetition connecting the siblings, with independent rollouts and with common random numbers."""
     series = list(colors)
     fig, axes = plt.subplots(
@@ -305,7 +307,7 @@ def plot_sibling_scores(scores, sigma, colors, depth, seed, results_path, sigma_
         for col, crn in enumerate([False, True]):
             ax = axes[row, col]
             q = scores[name][
-                scores_key(sigma, crn, seed, depth, (sigma_nrs or {}).get(name, 0))
+                scores_key(sigma, crn, seed, depth, (state_labels or {}).get(name, ""))
             ]
             # sort children by mean score, so a consistent ranking shows as parallel, rising lines
             order = np.argsort(q.mean(axis=0))
@@ -361,23 +363,21 @@ def plot_signal_check(
     """
     figures_path = Path(figures_path)
     figures_path.mkdir(parents=True, exist_ok=True)
-    dfs, scores, colors, sigma_nrs = [], {}, {}, {}
+    dfs, scores, colors, state_labels = [], {}, {}, {}
     for name, folder, color in runs:
-        df = pd.read_csv(Path(folder) / "signal_check.csv")
-        # runs from before sigma_nr existed had no neutron density noise
-        if "sigma_nr" not in df:
-            df["sigma_nr"] = 0.0
+        # keep_default_na so a run without state noise reads back as "" rather than NaN
+        df = pd.read_csv(Path(folder) / "signal_check.csv", keep_default_na=False)
         df = df[np.isclose(df["sigma_dtheta"], sigma_dtheta)].assign(series=name)
         dfs.append(df)
         scores[name] = np.load(Path(folder) / "sibling_scores.npz")
         colors[name] = color
-        sigma_nrs[name] = float(df["sigma_nr"].iloc[0])
+        state_labels[name] = str(df["state_noise"].iloc[0])
     df = pd.concat(dfs, ignore_index=True)
     plot_signal_by_depth(df, colors, figures_path)
     plot_crn_noise_reduction(df, colors, figures_path)
     if sibling_depth in df["depth"].values:
         plot_sibling_scores(
-            scores, sigma_dtheta, colors, sibling_depth, sibling_seed, figures_path, sigma_nrs
+            scores, sigma_dtheta, colors, sibling_depth, sibling_seed, figures_path, state_labels
         )
 
 
@@ -386,13 +386,13 @@ def main(
     depths=(20, 60, 100, 130, 150, 170),
     seeds=(0, 1, 2),
     horizon=FIXED["horizon"],
-    n_rollouts=1,
+    n_rollouts=3,
     n_children=8,
     n_reps=8,
     threshold=THRESHOLD,
-    aggregate="min",
-    sigma_nr=0,
-    results_path=RESULTS_PATH / "rollouts_only",
+    aggregate=FIXED["aggregate"],
+    state_sigmas=None,
+    results_path=BASE_PATH,
     plot=True,
 ):
     """Runs the signal check at one actuator noise level, with and without common random numbers, saves the results to results_path, and redraws the comparison figures.
@@ -402,14 +402,14 @@ def main(
         depths (tuple, optional): Depths of the parent nodes. Defaults to (20, 60, 100, 130, 150, 170).
         seeds (tuple, optional): Seeds for the environment and disturbances. Defaults to (0, 1, 2).
         horizon (int, optional): Max steps per scoring rollout (None runs to the end of the episode). Defaults to FIXED["horizon"].
-        n_rollouts (int, optional): Rollouts per score. Defaults to 1.
+        n_rollouts (int, optional): Rollouts per score. Defaults to 3.
         n_children (int, optional): Siblings per parent. Defaults to 8.
         n_reps (int, optional): Times each child is scored. Defaults to 8.
         threshold (float, optional): Specification threshold. Defaults to THRESHOLD.
-        aggregate (str, optional): "min" or "mean" of the rollouts' robustness for Q. Defaults to "min".
-        sigma_nr (float, optional): Neutron density (power fraction) noise per step. Defaults to 0.
-        results_path (Path, optional): Folder for signal_check.csv and sibling_scores.npz. Defaults to results/signal_check/rollouts_only.
-        plot (bool, optional): True to redraw the comparison figures with plot_signal_check() afterwards. Defaults to True.
+        aggregate (str, optional): "min" or "mean" of the rollouts' robustness for Q. Defaults to FIXED["aggregate"].
+        state_sigmas (dict, optional): State noise per step keyed by disturbances.Ds names, e.g. {"Tc": 2}. Defaults to None, meaning no state noise.
+        results_path (Path, optional): Folder for signal_check.csv and sibling_scores.npz. Defaults to BASE_PATH (results/signal_check/base).
+        plot (bool, optional): True to draw this run's figures in results_path afterwards. Defaults to True.
 
     Returns:
         pd.DataFrame: one row per common random numbers setting, seed, and depth
@@ -429,7 +429,7 @@ def main(
                 lam=FIXED["lambda"],
                 max_children=n_children,
                 disturbance_dist=make_disturbance_dist(
-                    sigma_dtheta=sigma_dtheta, sigma_nr=sigma_nr
+                    sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas or {}
                 ),
                 k_max=0,
                 environment=env.HolosMulti(**testing_kwargs),
@@ -452,19 +452,26 @@ def main(
                         "n_rollouts": n_rollouts,
                         "aggregate": aggregate,
                         "sigma_dtheta": sigma_dtheta,
-                        "sigma_nr": sigma_nr,
+                        "state_noise": state_noise_label(state_sigmas),
                         "seed": seed,
                         **summary,
                     }
                 )
-                scores[scores_key(sigma_dtheta, crn, seed, depth, sigma_nr)] = q
+                scores[
+                    scores_key(sigma_dtheta, crn, seed, depth, state_noise_label(state_sigmas))
+                ] = q
         print(f"done: common random numbers {crn}", flush=True)
 
     df = pd.DataFrame(rows).sort_values(["common_random_numbers", "depth", "seed"])
     df.to_csv(results_path / "signal_check.csv", index=False)
     np.savez(results_path / "sibling_scores.npz", **scores)
     if plot:
-        plot_signal_check(sigma_dtheta=sigma_dtheta, sibling_seed=seeds[0])
+        plot_signal_check(
+            runs=[(state_noise_label(state_sigmas) or "no state noise", results_path, MUTED_INK)],
+            sigma_dtheta=sigma_dtheta,
+            figures_path=results_path,
+            sibling_seed=seeds[0],
+        )
 
     summary = (
         df[df["common_random_numbers"]]
@@ -478,7 +485,7 @@ def main(
     return df
 
 
-def naive_failure_rate(sigma_nr, sigma_dtheta=SIGMA_DTHETA, m=300, threshold=THRESHOLD, seed=0):
+def naive_failure_rate(state_sigmas, sigma_dtheta=SIGMA_DTHETA, m=300, threshold=THRESHOLD, seed=0):
     """Fraction of m naive rollouts (direct falsification) that fail.
 
     Returns:
@@ -488,7 +495,7 @@ def naive_failure_rate(sigma_nr, sigma_dtheta=SIGMA_DTHETA, m=300, threshold=THR
     out = direct_falsify(
         environment=env.HolosMulti(**testing_kwargs),
         model=load_trained_model(MODEL_NAME),
-        disturbance_dist=make_disturbance_dist(sigma_dtheta=sigma_dtheta, sigma_nr=sigma_nr),
+        disturbance_dist=make_disturbance_dist(sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas),
         m=m,
         threshold=threshold,
         percent=True,
@@ -497,46 +504,41 @@ def naive_failure_rate(sigma_nr, sigma_dtheta=SIGMA_DTHETA, m=300, threshold=THR
     return out["p_fail"], out["std_err"]
 
 
-def check_nr(
-    sigma_nr_values=(0.001, 0.002, 0.005),
-    reference=RESULTS_PATH / "rollouts_only_3_mean",
-    n_rollouts=3,
-    aggregate="mean",
+def check_state_noise(
+    variable="Tc",
+    values=(1, 2, 5),
+    units="K",
     naive_m=300,
 ):
-    """Runs the signal check at each neutron density noise level, measures naive failure rates, and overlays them on the reference run (no neutron density noise) in results/signal_check/nr.
+    """Runs the signal check at each noise level on one state variable, measures naive failure rates, and overlays them on the run without state noise in results/signal_check/<variable>.
 
     Args:
-        sigma_nr_values (tuple, optional): Neutron density noise levels. Defaults to (0.001, 0.002, 0.005).
-        reference (Path, optional): Run folder without neutron density noise, at the same scoring settings. Defaults to rollouts_only_3_mean.
-        n_rollouts (int, optional): Rollouts per score. Defaults to 3.
-        aggregate (str, optional): "min" or "mean" of the rollouts' robustness for Q. Defaults to "mean".
+        variable (str, optional): State variable to perturb, by its disturbances.Ds name. Defaults to "Tc".
+        values (tuple, optional): Noise levels (std per step). Defaults to (1, 2, 5).
+        units (str, optional): Units of the noise levels, for labels. Defaults to "K".
         naive_m (int, optional): Naive rollouts per failure rate. Defaults to 300.
 
     Returns:
         pd.DataFrame: naive failure rate for each level, including 0
     """
-    figures_path = RESULTS_PATH / "nr"
+    figures_path = RESULTS_PATH / variable
     figures_path.mkdir(parents=True, exist_ok=True)
-    # sigma_nr is ordered: gray reference, then one blue ramp
+    # the reference run without state noise, at the same scoring settings
+    if not (BASE_PATH / "signal_check.csv").exists():
+        main(results_path=BASE_PATH, plot=False)
+    # the noise level is ordered: gray reference, then one blue ramp
     ramp = ["#86b6ef", "#2a78d6", "#104281", "#0d366b"]
-    runs = [(sigma_label(SIGMA_DTHETA) + ", no nr noise", reference, MUTED_INK)]
-    for sigma_nr, color in zip(sigma_nr_values, ramp):
-        folder = RESULTS_PATH / f"nr_{sigma_nr:g}"
-        main(
-            n_rollouts=n_rollouts,
-            aggregate=aggregate,
-            sigma_nr=sigma_nr,
-            results_path=folder,
-            plot=False,
-        )
-        runs.append((f"+ nr noise σ = {sigma_nr:g}", folder, color))
+    runs = [(f"{sigma_label(SIGMA_DTHETA)}, no state noise", BASE_PATH, MUTED_INK)]
+    for value, color in zip(values, ramp):
+        folder = RESULTS_PATH / f"{variable}_{value:g}"
+        main(state_sigmas={variable: value}, results_path=folder, plot=False)
+        runs.append((f"+ {variable} noise σ = {value:g} {units}", folder, color))
 
     rates = []
-    for sigma_nr in (0, *sigma_nr_values):
-        p_fail, std_err = naive_failure_rate(sigma_nr, m=naive_m)
-        rates.append({"sigma_nr": sigma_nr, "p_fail": p_fail, "std_err": std_err, "m": naive_m})
-        print(f"naive p_fail at sigma_nr = {sigma_nr:g}: {p_fail:.4f} +/- {std_err:.4f}", flush=True)
+    for value in (0, *values):
+        p_fail, std_err = naive_failure_rate({variable: value}, m=naive_m)
+        rates.append({"variable": variable, "sigma": value, "p_fail": p_fail, "std_err": std_err, "m": naive_m})
+        print(f"naive p_fail at sigma_{variable} = {value:g}: {p_fail:.4f} +/- {std_err:.4f}", flush=True)
     rates = pd.DataFrame(rates)
     rates.to_csv(figures_path / "naive_p_fail.csv", index=False)
 

@@ -142,10 +142,10 @@ def train(
 
 
 if __name__ == "__main__":
-    # train a model
+    # train a model. "pkefix_" models use the corrected fuel heat balance in pke.py; the "exp_" models used Tunkle et al.'s (Tf - Tc)
     for seed in [0, 14, 37]:
         train(
-            model_name="exp_",
+            model_name="pkefix_",
             env_type=env.HolosMulti,
             training_profile="train",
             episode_length=200,  # N time steps

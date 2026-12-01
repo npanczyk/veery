@@ -25,14 +25,15 @@ from helpers import load_trained_model
 # same setup as holos_tutorial.ipynb
 PROFILE = "test"
 MODEL_NAME = "exp__seed14"
-# chosen by calibrate_threshold.py with observation noise only (p_fail ~3e-3; 0.03 fails ~64% of nominal rollouts).
-# recalibrate after changing the disturbances in make_disturbance_dist
+# chosen by calibrate_threshold.py with observation noise only, on the pke.py model before the fuel heat balance fix
+# (p_fail ~3e-3). Recalibrate for the fixed model and the final disturbances in make_disturbance_dist
 THRESHOLD = 0.05
 # actuator noise on each drum's rate (deg/step), 10% of the 0.5 deg/s max drum rate. Provisional, pending signal_check.py
 SIGMA_DTHETA = 0.05
-# noise on the relative neutron density (power fraction) per step, added to the reactor state. 0 until signal_check.py picks a value
-# for scale, the margin at THRESHOLD = 0.05 and 0.5 power is 0.025
-SIGMA_NR = 0
+# std of the noise added to reactor state variables each step, keyed by the disturbances.Ds names (nr, precursors, Tf, Tm, Tc, xe, i).
+# Coolant temperature noise (K, e.g. {"Tc": 2}) stands in for helium inlet temperature and flow fluctuations.
+# Empty until signal_check.check_state_noise picks a value
+STATE_SIGMAS = {}
 # hyperparameters held fixed (not tuned) for every candidate, trial, and pilot run.
 # lambda: the per-step disturbance loglikelihood varies by ~2 between siblings while robustness differs by ~1e-3, so 1e-6 only breaks ties
 # horizon: scoring rollouts stop after 20 steps instead of running to the end of the episode
@@ -69,28 +70,21 @@ PILOT_CANDIDATES = {
 NAIVE = "naive"
 
 
-def make_disturbance_dist(sigma_dtheta=SIGMA_DTHETA, sigma_nr=SIGMA_NR):
-    """Disturbance distribution from holos_tutorial.ipynb (observation noise) plus actuator noise on the drum rates and state noise on the neutron density.
+def make_disturbance_dist(sigma_dtheta=SIGMA_DTHETA, state_sigmas=None):
+    """Disturbance distribution from holos_tutorial.ipynb (observation noise) plus actuator noise on the drum rates and state noise.
 
     Args:
         sigma_dtheta (float, optional): Std of the noise added to each drum's commanded rate, in deg/step. Defaults to SIGMA_DTHETA. 0 gives no actuator noise.
-        sigma_nr (float, optional): Std of the noise added to the relative neutron density (power fraction) each step. Defaults to SIGMA_NR. 0 gives no state noise.
+        state_sigmas (dict, optional): Std of the noise added to each state variable per step, keyed by the disturbances.Ds names (e.g. {"Tc": 2}); variables left out get none. Defaults to None, which uses STATE_SIGMAS.
 
     Returns:
         DisturbanceDistribution: the disturbance distribution
     """
+    state_sigmas = STATE_SIGMAS if state_sigmas is None else state_sigmas
     return DisturbanceDistribution(
         Do=disturbances.Do(sigma_p=0.005, sigma_drum=0.005),
         Da=disturbances.Da(sigma_dtheta=sigma_dtheta),
-        Ds=disturbances.Ds(
-            sigma_nr=sigma_nr,
-            sigma_precursors=0,
-            sigma_Tf=0,
-            sigma_Tm=0,
-            sigma_Tc=0,
-            sigma_xe=0,
-            sigma_i=0,
-        ),
+        Ds=disturbances.Ds(**{f"sigma_{k}": v for k, v in state_sigmas.items()}),
     )
 
 
