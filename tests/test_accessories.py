@@ -66,6 +66,23 @@ def test_rollout_from_snapshot_runs_to_runtime(
     assert bakery.time == bakery.runtime
 
 
+@pytest.mark.parametrize("horizon, expected_steps", [(2, 2), (10, 5), (None, 5)])
+def test_rollout_from_snapshot_horizon(
+    bakery, dummy_model, dummy_disturbance_dist, horizon, expected_steps
+):
+    snap = bakery.get_snapshot()
+    actual, desired = rollout_from_snapshot(
+        bakery,
+        dummy_model,
+        snap,
+        dummy_disturbance_dist,
+        get_actual=lambda env: env.cakes,
+        horizon=horizon,
+    )
+    # the rollout stops at the horizon, or at runtime=5 if that comes first
+    assert len(actual) == len(desired) == expected_steps
+
+
 def test_cost_tracker_record_failure():
     cost = CostTracker()
     cost.env_steps = 4

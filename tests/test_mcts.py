@@ -260,6 +260,86 @@ def test_score(mcts_alg):
     assert score == pytest.approx(1 - 0.01 * (-3))
 
 
+def test_score_min_over_rollouts(mcts_alg, monkeypatch):
+    # script three rollouts that deviate from the order by 0, 1.5, and 0.5 cakes (threshold 2)
+    deviations = iter([0, 1.5, 0.5])
+    monkeypatch.setattr(
+        mcts_alg.environment,
+        "rollout_from_snapshot",
+        lambda model, snap, disturbance_distribution, horizon=None: (
+            [1 + next(deviations)],
+            [1],
+        ),
+    )
+    snap = mcts_alg.environment.get_snapshot()
+    score = mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1)
+    # the worst rollout (rho = 2 - 1.5) beats the path (rho = 1), and the mean would be 1
+    assert score == pytest.approx(0.5 - 0.01 * (-3))
+
+
+class RngDisturbanceDistribution:
+    """Draws from an rng attribute like DisturbanceDistribution, so common random numbers can be tested."""
+
+    def __init__(self, seed=0):
+        self.seed(seed)
+
+    def seed(self, seed=None):
+        self.rng = np.random.default_rng(seed)
+
+    def sample(self, state=None, action=None):
+        return Disturbance(0, 0, int(self.rng.integers(10**9)))
+
+    def logpdf(self, x):
+        return (0, 0, 0)
+
+
+def test_common_random_numbers(mcts_alg, monkeypatch):
+    dist = RngDisturbanceDistribution()
+    mcts_alg.disturbance_dist = dist
+    mcts_alg.n_rollouts = 2
+    seen = []
+
+    def recording_rollout(model, snap, disturbance_distribution, horizon=None):
+        seen.append([disturbance_distribution.sample().xs for _ in range(3)])
+        return [1], [1]
+
+    monkeypatch.setattr(mcts_alg.environment, "rollout_from_snapshot", recording_rollout)
+    snap = mcts_alg.environment.get_snapshot()
+    main_state = dist.rng.bit_generator.state
+
+    # two siblings share their parent's rollout seed
+    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=123)
+    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=123)
+    # a node with a different parent
+    mcts_alg.score(snap, Disturbance(0, 0, 0), path_rho=1, rollout_seed=456)
+
+    # rollout i of each sibling sees the same disturbances, and the two rollouts differ from each other
+    assert seen[0:2] == seen[2:4]
+    assert seen[0] != seen[1]
+    assert seen[4:6] != seen[0:2]
+    # scoring never touches the main stream, so edge disturbances are unaffected
+    assert dist.rng.bit_generator.state == main_state
+
+
+def test_run_mcts_rollout_seeds(bakery, dummy_model, tmp_path):
+    tree = run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=RngDisturbanceDistribution(),
+        results_path=tmp_path,
+        threshold=10**10,
+        iterations=30,
+        percent=False,
+        save_tree=False,
+        save_failure_files=False,
+    )
+    seeds = [n.rollout_seed for n in tree]
+    assert None not in seeds
+    assert len(set(seeds)) == len(seeds)
+    # siblings get different edge disturbances from the main stream
+    edges = [c.edge[2].xs for c in tree[0].children]
+    assert len(set(edges)) == len(edges) > 1
+
 def test_node_terminal_and_dead(demo_tree):
     node = demo_tree["r2c2"]
     assert node.is_terminal() == True
@@ -432,6 +512,62 @@ def test_run_mcts_max_env_steps(
     assert cost["env_steps"] <= max_env_steps + 1 + 3 * bakery.runtime
     assert cost["iterations_run"] < iterations
     assert config["max_env_steps"] == max_env_steps
+
+
+def test_run_mcts_horizon(bakery, dummy_model, failing_disturbance_dist, tmp_path):
+    import json
+
+    tree = run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=failing_disturbance_dist,
+        results_path=tmp_path,
+        threshold=0.5,
+        iterations=30,
+        hyperparams={
+            "c": 0.5,
+            "k": 1,
+            "alpha": 0.25,
+            "lambda": 0.01,
+            "max_children": 3,
+            "n_rollouts": 1,
+            "horizon": 1,
+        },
+        percent=False,
+        save_tree=False,
+    )
+    with open(tmp_path / "cost.json") as f:
+        cost = json.load(f)
+    with open(tmp_path / "config.json") as f:
+        config = json.load(f)
+
+    # each expansion is its own step plus a 1-step rollout, except at runtime where no steps remain
+    expected = sum(
+        1 + (n.state["time"] < bakery.runtime) for n in tree[1:]
+    )
+    assert cost["env_steps"] == expected
+    assert config["hyperparams"]["horizon"] == 1
+
+
+def test_run_mcts_config_records_defaults(
+    bakery, dummy_model, dummy_disturbance_dist, tmp_path
+):
+    import json
+
+    run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=dummy_disturbance_dist,
+        results_path=tmp_path,
+        threshold=0.5,
+        iterations=5,
+        percent=False,
+        save_tree=False,
+    )
+    with open(tmp_path / "config.json") as f:
+        config = json.load(f)
+    assert config["hyperparams"]["horizon"] == 20
+    assert config["hyperparams"]["n_rollouts"] == 3
 
 
 def test_run_mcts_no_failure_files(

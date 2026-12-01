@@ -153,13 +153,14 @@ class InvertedPendulum:
         # re-generate the observation dict here to prevent future corruptions from modifying an attribute
         return {k: v.copy() for k, v in snap["observation"].items()}
 
-    def rollout_from_snapshot(self, model, snap, disturbance_distribution):
+    def rollout_from_snapshot(self, model, snap, disturbance_distribution, horizon=None):
         return accessories.rollout_from_snapshot(
             self,
             model,
             snap,
             disturbance_distribution,
             get_actual=lambda env: env.state["theta"],
+            horizon=horizon,
         )
 
     def state_robustness(self, threshold, percent=True):

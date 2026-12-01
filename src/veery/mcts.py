@@ -7,6 +7,7 @@ import os
 import json
 import pickle
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from veery.accessories import robustness, CostTracker
 from veery.fuzzing import Disturbance, DisturbanceDistribution, describe_distribution
@@ -47,6 +48,39 @@ def lcb(node, c):
     return live_children[best_child_index]
 
 
+def draw_rollout_seed(disturbance_dist):
+    """Draws a seed for a node's children's rollouts from the disturbance distribution's main random stream.
+
+    Args:
+        disturbance_dist (DisturbanceDistribution): distribution with an rng attribute (np.random.Generator)
+
+    Returns:
+        int: the seed, or None if the distribution has no rng (e.g. a scripted test distribution)
+    """
+    rng = getattr(disturbance_dist, "rng", None)
+    return None if rng is None else int(rng.integers(2**63))
+
+
+@contextmanager
+def common_random_numbers(disturbance_dist, seed, i):
+    """Temporarily samples disturbances from a generator seeded by (seed, i) instead of the main stream, so rollout i of every sibling sees the same disturbances. The main stream is restored afterwards.
+
+    Args:
+        disturbance_dist (DisturbanceDistribution): distribution with an rng attribute (np.random.Generator)
+        seed (int): the parent's rollout seed, or None to leave the main stream in place
+        i (int): index of the rollout
+    """
+    if seed is None or not hasattr(disturbance_dist, "rng"):
+        yield
+        return
+    main_rng = disturbance_dist.rng
+    disturbance_dist.rng = np.random.default_rng([seed, i])
+    try:
+        yield
+    finally:
+        disturbance_dist.rng = main_rng
+
+
 class MCTS:
     def __init__(
         self,
@@ -62,6 +96,7 @@ class MCTS:
         threshold,
         percent=True,
         n_rollouts=3,
+        horizon=20,
     ):
         self.c = c  # exploration constant
         self.k = k  # progressive widening constant
@@ -77,6 +112,7 @@ class MCTS:
         self.threshold = threshold  # specification threshold
         self.percent = percent  # whether threshold is a fractional or flat deviation
         self.n_rollouts = n_rollouts  # number of rollouts used to score each new node
+        self.horizon = horizon  # max steps per scoring rollout (None runs to the end of the episode)
         self.cost = CostTracker()
 
     def initialize_tree(self, seed=None):
@@ -86,7 +122,13 @@ class MCTS:
         else:
             self.environment.reset()
         initial_state = self.environment.get_snapshot()
-        return [Node(state=initial_state, N=1)]
+        return [
+            Node(
+                state=initial_state,
+                N=1,
+                rollout_seed=draw_rollout_seed(self.disturbance_dist),
+            )
+        ]
 
     def select(self, tree):
         """Method to select a node
@@ -109,40 +151,41 @@ class MCTS:
             node = selected_child
         return node
 
-    def score(self, snapshot, x, path_rho):
-        """Scoring function to return Q for a node, averaged over self.n_rollouts rollouts
+    def score(self, snapshot, x, path_rho, rollout_seed=None):
+        """Scoring function to return Q for a node: the minimum robustness over the path and self.n_rollouts rollouts of at most self.horizon steps, minus the weighted loglikelihood of the disturbance
 
         Args:
             snapshot (dict): Snapshot of environment state from env.get_snapshot()
             x (Disturbance): Disturbance that led to node of interest
+            path_rho (float): Minimum robustness along the path to the node
+            rollout_seed (int, optional): The parent's rollout seed, so siblings' rollouts see the same disturbances (common random numbers). Defaults to None, which samples rollouts from the main stream.
 
         Returns:
             float: Q value for a node
         """
 
-        rho_list = []
+        rho_list = [path_rho]
         for i in range(self.n_rollouts):
-            actual, desired = self.environment.rollout_from_snapshot(
-                model=self.model,
-                snap=snapshot,
-                disturbance_distribution=self.disturbance_dist,
-            )
+            with common_random_numbers(self.disturbance_dist, rollout_seed, i):
+                actual, desired = self.environment.rollout_from_snapshot(
+                    model=self.model,
+                    snap=snapshot,
+                    disturbance_distribution=self.disturbance_dist,
+                    horizon=self.horizon,
+                )
             # actual has one entry per step, so this counts the rollout's steps exactly
             self.cost.env_steps += len(actual)
             self.cost.rollouts += 1
-            # we want the robustness to be the min robustness of the whole trajectory, including parent nodes, so check for min between path and sampled rollout
             rho_list.append(
-                min(
-                    path_rho,
-                    robustness(actual, desired, self.threshold, percent=self.percent),
-                )
+                robustness(actual, desired, self.threshold, percent=self.percent)
             )
 
-        avg_rho = np.mean(np.array(rho_list))
+        # the node is as close to failure as the worst of its path and rollouts, which is what matters for finding failures
+        min_rho = np.min(np.array(rho_list))
 
         # loglikelihood of the disturbance, summed over all three components (xo, xa, xs)
         ll = np.sum(self.disturbance_dist.logpdf(x))
-        return avg_rho - self.lam * ll
+        return min_rho - self.lam * ll
 
 
 class Node:
@@ -156,6 +199,7 @@ class Node:
         path_rho=np.inf,
         dead=False,
         cost=0,
+        rollout_seed=None,
     ):
         self.state = state
         self.parent = parent
@@ -166,6 +210,7 @@ class Node:
         self.path_rho = path_rho  # minimum robustness along the path
         self.dead = dead  # dead means terminal or exhausted
         self.cost = cost  # cumulative env_steps of the search when this node was created
+        self.rollout_seed = rollout_seed  # seeds the rollouts of this node's children, so siblings are scored with the same disturbances
 
     def __repr__(self):
         return (
@@ -221,8 +266,15 @@ class Node:
         # update the child's path robustness based on this step
         child_path_rho = min(self.path_rho, rho_step)
 
-        # score the node
-        q = alg.score(snapshot=snapshot, x=x, path_rho=child_path_rho)
+        # drawn from the main stream before scoring, so it doesn't depend on the scoring rollouts
+        child_rollout_seed = draw_rollout_seed(alg.disturbance_dist)
+        # score the node, with the same rollout disturbances as its siblings
+        q = alg.score(
+            snapshot=snapshot,
+            x=x,
+            path_rho=child_path_rho,
+            rollout_seed=self.rollout_seed,
+        )
         child_node = Node(
             state=snapshot,
             parent=self,
@@ -231,6 +283,7 @@ class Node:
             Q=q,
             path_rho=child_path_rho,
             cost=alg.cost.env_steps,
+            rollout_seed=child_rollout_seed,
         )
         # extend is only called on non-terminal nodes, so this is the first failing step on the path (same as rank_failures)
         if child_path_rho < 0:
@@ -442,13 +495,13 @@ def run_MCTS(
     """Runs Monte Carlo Tree Search for number of defined iterations.
 
     Args:
-        environment (object): Problem environment that implements the veery interface (profile, state, reset, step, get_snapshot, set_snapshot, rollout_from_snapshot, state_robustness)
+        environment (object): Problem environment that implements the veery interface (profile, state, reset, step, get_snapshot, set_snapshot, rollout_from_snapshot with a horizon keyword, state_robustness)
         model (object): Controller with an SB3-style predict(observation, deterministic=True) method that returns (action, state)
         disturbance_dist (DisturbanceDistribution): Distribution that disturbances are sampled from
         results_path (str): Folder where tree.pkl, failures.csv, failure_sequences.pkl, and cost.json are saved
         threshold (float): Specification threshold, as a deviation from the profile
         iterations (int, optional): Number of MCTS iterations (k_max). Defaults to 100.
-        hyperparams (dict, optional): MCTS hyperparameters with keys "c", "k", "alpha", "lambda", "max_children", and optionally "n_rollouts" (rollouts per node score, defaults to 3). Defaults to None, which uses c=0.5, k=1, alpha=0.25, lambda=0.01, max_children=3.
+        hyperparams (dict, optional): MCTS hyperparameters with keys "c", "k", "alpha", "lambda", "max_children", and optionally "n_rollouts" (rollouts per node score, defaults to 3) and "horizon" (max steps per scoring rollout, defaults to 20; None runs to the end of the episode). Defaults to None, which uses c=0.5, k=1, alpha=0.25, lambda=0.01, max_children=3.
         percent (bool, optional): True if threshold is a fractional deviation from the profile, False if it is a flat deviation. Defaults to True.
         seed (int, optional): Seeds the disturbance distribution and the environment reset (environment.reset(seed=seed)), so the same seed gives the same tree. Defaults to None, which leaves both unseeded.
         model_name (str, optional): Name of the model recorded in config.json. Defaults to None, which uses the model's class name.
@@ -487,6 +540,7 @@ def run_MCTS(
         threshold=threshold,  # error tolerance for determining failures
         percent=percent,
         n_rollouts=hyperparams.get("n_rollouts", 3),
+        horizon=hyperparams.get("horizon", 20),
     )
 
     # save the run settings before searching, so they're there even if the run crashes
@@ -497,7 +551,12 @@ def run_MCTS(
         disturbance_dist=disturbance_dist,
         threshold=threshold,
         iterations=iterations,
-        hyperparams=hyperparams,
+        # include the defaults used for optional keys, so the config fully describes the run
+        hyperparams={
+            **hyperparams,
+            "n_rollouts": alg.n_rollouts,
+            "horizon": alg.horizon,
+        },
         percent=percent,
         seed=seed,
         model_name=model_name,

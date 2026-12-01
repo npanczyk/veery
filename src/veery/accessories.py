@@ -70,8 +70,10 @@ class CostTracker:
         return self.env_steps
 
 
-def rollout_from_snapshot(env, model, snap, disturbance_distribution, get_actual):
-    """Runs a rollout of a model from a snapshot until the episode ends. Environments can call this from their own rollout_from_snapshot method, which MCTS uses to score nodes.
+def rollout_from_snapshot(
+    env, model, snap, disturbance_distribution, get_actual, horizon=None
+):
+    """Runs a rollout of a model from a snapshot until the episode ends or horizon steps have run. Environments can call this from their own rollout_from_snapshot method, which MCTS uses to score nodes.
 
     Args:
         env (object): environment implementing set_snapshot, step (gymnasium-style return), profile, state, time, and runtime
@@ -79,6 +81,7 @@ def rollout_from_snapshot(env, model, snap, disturbance_distribution, get_actual
         snap (dict): snapshot of the environment state from env.get_snapshot()
         disturbance_distribution (DisturbanceDistribution): sampled once per step
         get_actual (function): takes env and returns the actual output at the current state, compared against env.profile(env.time)
+        horizon (int, optional): maximum number of steps in the rollout. Defaults to None, which runs until the episode ends.
     Returns:
         tuple: actual output over rollout, desired output over rollout
     """
@@ -86,7 +89,11 @@ def rollout_from_snapshot(env, model, snap, disturbance_distribution, get_actual
     actual = []
     desired = []
     done = False
-    while env.time < env.runtime and not done:
+    while (
+        env.time < env.runtime
+        and not done
+        and (horizon is None or len(actual) < horizon)
+    ):
         action, _ = model.predict(observation, deterministic=True)
         x = disturbance_distribution.sample(state=env.state, action=action)
         observation, _, terminated, truncated, _ = env.step(action=action, disturbance=x)

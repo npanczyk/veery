@@ -27,12 +27,15 @@ PROFILE = "test"
 MODEL_NAME = "exp__seed14"
 # replace with the threshold chosen by calibrate_threshold.py (0.03 fails ~64% of nominal rollouts)
 THRESHOLD = 0.05
-# current run_MCTS defaults, enqueued as the first trial so the tuned values can be compared against them
+# hyperparameters held fixed (not tuned) for every candidate, trial, and pilot run.
+# lambda: the per-step disturbance loglikelihood varies by ~2 between siblings while robustness differs by ~1e-3, so 1e-6 only breaks ties
+# horizon: scoring rollouts stop after 20 steps instead of running to the end of the episode
+FIXED = {"lambda": 1e-6, "horizon": 20}
+# current run_MCTS defaults (other than FIXED), enqueued as the first trial so the tuned values can be compared against them
 BASELINE = {
     "c": 0.5,
     "k": 1,
     "alpha": 0.25,
-    "lambda": 0.01,
     "max_children": 3,
     "n_rollouts": 3,
 }
@@ -41,21 +44,16 @@ V2_BEST = {
     "c": 0.03458060635906981,
     "k": 0.31084396432771866,
     "alpha": 0.039325461334666544,
-    "lambda": 0.9445802342993945,
     "max_children": 9,
     "n_rollouts": 1,
 }
-# the per-step disturbance loglikelihood is ~35 and robustness is ~0.01, so lambda above ~1e-3 drowns out robustness in the node score
 PILOT_CANDIDATES = {
     "baseline": BASELINE,
     "v2_best": V2_BEST,
-    "v2_best_lambda1e-4": {**V2_BEST, "lambda": 1e-4},
-    "v2_best_lambda0": {**V2_BEST, "lambda": 0},
     "branching": {
         "c": 0.05,
         "k": 2,
         "alpha": 0.5,
-        "lambda": 1e-5,
         "max_children": 10,
         "n_rollouts": 1,
     },
@@ -178,7 +176,7 @@ def evaluate(
     """Runs each candidate, plus naive sampling, on every seed.
 
     Args:
-        candidates (dict): Name to MCTS hyperparameters
+        candidates (dict): Name to MCTS hyperparameters. FIXED is applied on top of them.
         model (sb3 model): Controller being falsified
         results_path (Path): Folder for the runs' config.json and cost.json
         threshold (float): Specification threshold, as a fractional deviation from the profile
@@ -191,6 +189,8 @@ def evaluate(
     """
     rows = []
     for name, hyperparams in {**candidates, NAIVE: None}.items():
+        if hyperparams is not None:
+            hyperparams = {**hyperparams, **FIXED}
         steps, n_found, depths, root_children = [], 0, [], []
         for seed in seeds:
             if name == NAIVE:
@@ -249,10 +249,9 @@ def objective(
         "c": trial.suggest_float("c", 1e-4, 1, log=True),
         "k": trial.suggest_float("k", 0.1, 3),
         "alpha": trial.suggest_float("alpha", 0.01, 0.7),
-        # 1e-7 * ~35 (per-step loglikelihood) is ~0, so the low end turns the likelihood term off
-        "lambda": trial.suggest_float("lambda", 1e-7, 1e-2, log=True),
         "max_children": trial.suggest_int("max_children", 2, 15),
         "n_rollouts": trial.suggest_int("n_rollouts", 1, 3),
+        **FIXED,
     }
 
     steps, n_found, depths, root_children = [], 0, [], []
@@ -430,8 +429,9 @@ def main(
     )
     # only enqueue for a new study, otherwise resuming would rerun them
     if len(study.trials) == 0:
-        for params in [BASELINE, {**V2_BEST, "lambda": 1e-4}, *warm_starts]:
-            study.enqueue_trial(params)
+        for params in [BASELINE, V2_BEST, *warm_starts]:
+            # only the searched hyperparameters can be enqueued
+            study.enqueue_trial({k: v for k, v in params.items() if k not in FIXED})
 
     model = load_trained_model(MODEL_NAME)
     study.optimize(

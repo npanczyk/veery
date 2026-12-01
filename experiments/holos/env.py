@@ -345,13 +345,14 @@ class HolosMulti(gym.Env):
         # re-generate the observation dict here to prevent future corruptions from modifying an attribute
         return {k: v.copy() for k, v in snap["observation"].items()}
 
-    def rollout_from_snapshot(self, model, snap, disturbance_distribution):
+    def rollout_from_snapshot(self, model, snap, disturbance_distribution, horizon=None):
         """Runs a rollout of a pretrained model from a snapshot.
 
         Args:
             model (sb3.PPO model object): loaded pre-trained model used on the entire rollout
             snapshot (dict): snapshot of the environment state
             disturbance_distribution (Disturbance object from fuzzing.py)
+            horizon (int, optional): maximum number of steps in the rollout. Defaults to None, which runs until the episode ends.
         Returns:
             tuple: actual power over rollout, desired power over rollout
         """
@@ -361,6 +362,7 @@ class HolosMulti(gym.Env):
             snap,
             disturbance_distribution,
             get_actual=lambda env: env._p,
+            horizon=horizon,
         )
 
     def state_robustness(self, threshold, percent=True):

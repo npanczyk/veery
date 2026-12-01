@@ -108,11 +108,13 @@ class Bakery:
         self.cakes = snap["cakes"]
         self._update_state()
 
-    def rollout_from_snapshot(self, model, snap, disturbance_distribution):
+    def rollout_from_snapshot(self, model, snap, disturbance_distribution, horizon=None):
         self.set_snapshot(snap)
         actual_cakes = []
         desired_cakes = []
-        while self.time < self.runtime:
+        while self.time < self.runtime and (
+            horizon is None or len(actual_cakes) < horizon
+        ):
             action, _ = model.predict(observation=self.cakes, deterministic=True)
             x = disturbance_distribution.sample(state=self.state, action=action)
             self.step(action=action, disturbance=x)
