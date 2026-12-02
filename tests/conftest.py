@@ -25,8 +25,8 @@ class DummyDisturbanceDistribution:
         return Disturbance(0.1, 0, next(self.xs_values))
 
     def logpdf(self, x):
-        # mcts only reads the observation (0th) entry, so put the cost of a big xs there; this makes larger disturbances less likely and gives rank_failures something to sort on
-        return (-2.0 - abs(x.xs), 0, 0)
+        # mcts and direct_falsify sum all three entries, so each step costs -3
+        return (-2.0, 0, -1)
 
 
 @pytest.fixture
@@ -108,11 +108,13 @@ class Bakery:
         self.cakes = snap["cakes"]
         self._update_state()
 
-    def rollout_from_snapshot(self, model, snap, disturbance_distribution):
+    def rollout_from_snapshot(self, model, snap, disturbance_distribution, horizon=None):
         self.set_snapshot(snap)
         actual_cakes = []
         desired_cakes = []
-        while self.time < self.runtime:
+        while self.time < self.runtime and (
+            horizon is None or len(actual_cakes) < horizon
+        ):
             action, _ = model.predict(observation=self.cakes, deterministic=True)
             x = disturbance_distribution.sample(state=self.state, action=action)
             self.step(action=action, disturbance=x)

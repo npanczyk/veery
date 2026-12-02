@@ -11,6 +11,18 @@ ISSN 2590-1745,
 https://doi.org/10.1016/j.ecmx.2025.101090.
 
 The authors' original implementation is available at: https://github.com/aims-umich/microdrum-marl.
+
+The point kinetics and 3-temperature thermal-fluids model and its parameters (Table 2) come from:
+
+B. Kochunas, K. Barr, S. Kinast, and S. Choi,
+Global and Local Reactivity Assessments for Passive Control Systems of Multi-module HTGR Special Purpose Reactors,
+NE/8887/2020-003-00 (NURAM-2020-005-00), University of Michigan, 2020.
+
+This implementation departs from Tunkle et al.'s in the fuel heat balance. Eq. 8 of that report (and Tunkle et al.'s
+code) removes fuel heat as K_fm * (Tf - Tc), but the report's linearized model (Eqs. 14 and 18), the definition of
+K_fm (fuel to moderator), and the moderator heat balance (Eq. 9) all use K_fm * (Tf - Tm), which also conserves
+energy. The initial temperatures are the steady state of the corrected equations for the 590 C core inlet
+temperature (Table 3 of the report; ANL/NSE-22/4 Table 3-1), rather than back-solved to fit the typo.
 """
 
 import time
@@ -36,7 +48,6 @@ class HolosPK:
         self.Sigma_f = 0.1117  # macro xsec fission m^-1, worked out backwards from estimated values in Choi 2020 p. 28 Fig.15c
         self.therm_n_vel = 2.19e3  # thermal neutron velocity m/s according to Wikipedia on neutron temp (0.25 eV)
         self.neutron_lifetime = 1.68e-3  # s, Lambda in paper
-        self.beta = 0.004801
         self.betas = np.array(
             [
                 1.42481e-04,
@@ -47,6 +58,8 @@ class HolosPK:
                 2.17806e-04,
             ]
         )
+        # the sum of the group fractions (480.15 pcm, vs. 480.10 pcm rounded in Table 2), so full power is an exact steady state
+        self.beta = self.betas.sum()
         self.lambdas = np.array(
             [1.272e-02, 3.174e-02, 1.160e-01, 3.110e-01, 1.400e00, 3.870e00]
         )
@@ -57,13 +70,7 @@ class HolosPK:
         self.M_m = 11573  # mass of moderator
         self.M_c = 500  # mass of coolant
         self.heat_f = 0.96  # q in paper, fraction of heat deposited in fuel
-        self.Tf0 = 832.4  # fuel initial temp, MPACT paper in K
-        self.Tm0 = 830.22  # moderator initial temp, MPACT paper in K
-        self.T_in = (
-            795.47  # inlet temp, computed to make initial conditions at steady state
-        )
-        self.T_out = 1106  # outlet temp, sooyoung's code
-        self.Tc0 = 814.35  # initial cladding temp, computed to make initial conditions at steady state
+        self.T_in = 863.15  # coolant inlet temp in K (590 C, Kochunas et al. 2020 Table 3)
         self.K_fm = 1.17e6  # W/K heat transfer coefficient fuel to moderator
         self.K_mc = 2.16e5  # W/K heat transfer coefficient moderator to coolant
         self.M_dot = 17.5  # kg/s, mass flow rate
@@ -74,6 +81,8 @@ class HolosPK:
         self.P_r = 22e6  # rated power in Watts
         self.u0 = 77.8  # degrees, steady state full power drum angle (77.56 earlier)
         self.rho_max = 0.00510  # max reactivity per drum (510 pcm)
+        # full power steady state temperatures (Tf0, Tm0, Tc0) and outlet temp (T_out), in K
+        self.steady_state_temperatures()
         # steady state drum reactivity
         self.rho_ss = self.rho_max * (1 - np.cos(np.deg2rad(self.u0))) / 2
         # initial iodine concentration
@@ -85,6 +94,22 @@ class HolosPK:
             self.yield_xe * self.Sigma_f * self.therm_n_vel * self.n_0
             + self.lambda_i * self.i0
         ) / (self.lambda_xe + self.sigma_xe * self.therm_n_vel * self.n_0)
+
+    def steady_state_temperatures(self):
+        """Sets the full power steady state temperatures from the inlet temperature.
+
+        Setting the fuel, moderator, and coolant heat balances in reactor_dae to zero at full power (n_r = 1) gives
+            fuel:      K_fm (Tf - Tm) = q P_r
+            moderator: K_mc (Tm - Tc) = (1 - q) P_r + K_fm (Tf - Tm) = P_r
+            coolant:   2 M_dot cp_c (Tc - T_in) = K_mc (Tm - Tc) = P_r
+        i.e. all of the power flows fuel -> moderator -> coolant -> out, so the temperatures follow from T_in.
+        Tc is the average of the inlet and outlet temperatures (the reason for the factor of 2), so T_out = 2 Tc - T_in.
+        """
+        self.Tc0 = self.T_in + self.P_r / (2 * self.M_dot * self.cp_c)
+        self.Tm0 = self.Tc0 + self.P_r / self.K_mc
+        self.Tf0 = self.Tm0 + self.heat_f * self.P_r / self.K_fm
+        # not a state, only a diagnostic (Kochunas et al. 2020 Table 3 reports 849.1 C = 1122.25 K from SAM)
+        self.T_out = 2 * self.Tc0 - self.T_in
 
     def get_initial_conditions(self):
         """Gets initial conditions using reactor params from init.
@@ -127,22 +152,19 @@ class HolosPK:
 
         return rho
 
-    def drum_forcing(self, drum_angles, drum_action, time=1):
+    def drum_forcing(self, drum_angles, new_drum_angles, time=1):
         """Creates a list of interpolator functions for drum angles over a time step determined by time.
 
         Args:
             drum_angles (list): list of current drum angles, in degrees
-            drum_action (list): list of drum angle changes, in degrees
+            new_drum_angles (list): list of drum angles at the end of the step, in degrees (already clipped to physical limits)
             time (int, optional): duration of a single control step in seconds. Defaults to 1 second.
 
         Returns:
             list: a list of interpolator functions (functions of time)
         """
         drum_forcers = []
-        for i, drum_angle in enumerate(drum_angles):
-            new_angle = np.clip(
-                drum_angle + drum_action[i], 0, 180
-            ).item()  # can't go beyond limits
+        for drum_angle, new_angle in zip(drum_angles, new_drum_angles):
             drum_forcers.append(interp1d([0, time], [drum_angle, new_angle]))
 
         assert len(drum_forcers) == len(drum_angles)  # sanity check
@@ -177,8 +199,8 @@ class HolosPK:
         )
 
         # Thermal–hydraulics model of the reactor core
-        # get d(fuel temp)
-        d_Tf = (self.heat_f * self.P_r * n_r - self.K_fm * (Tf - Tc)) / (
+        # get d(fuel temp). Fuel heat goes to the moderator, as in Kochunas et al. 2020 Eqs. 9, 14, and 18 (their Eq. 8 has Tc by mistake)
+        d_Tf = (self.heat_f * self.P_r * n_r - self.K_fm * (Tf - Tm)) / (
             self.M_f * self.cp_f
         )
 

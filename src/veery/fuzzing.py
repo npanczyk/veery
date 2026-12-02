@@ -11,19 +11,30 @@ class ZeroDist:
     def __init__(self):
         return
 
-    def rvs(self, size=None):
+    def rvs(self, size=None, random_state=None):
         """Samples from a "zero distribution" (deterministic)
+
+        Draws (and discards) one standard normal per sample from random_state, the same as a Gaussian would, so a
+        variable uses the same random numbers whether its sigma is 0 or not. Otherwise turning one disturbance on
+        would shift the draws of every variable sampled after it, and the same seed would no longer give the same
+        disturbances to the others.
 
         Args:
             size (int, optional): Number of samples to be drawn. Defaults to None.
+            random_state (np.random.Generator, optional): Generator to draw the discarded samples from. Defaults to None, which draws nothing.
 
         Returns:
             Numpy array or float: Random samples
         """
+        if random_state is not None:
+            random_state.standard_normal(size)
         if size:
             return np.zeros(size)
         else:
             return 0.0
+
+    def to_dict(self):
+        return {"distribution": "zero"}
 
     def logpdf(self, x):
         """Gets the loglikelihood given a sample and returns 0 for deterministic runs.
@@ -53,12 +64,38 @@ def gaussian(sigma, mean=0):
         return norm(mean, sigma)
 
 
+def describe_distribution(dist):
+    """Describes a distribution as a JSON-friendly dictionary, for saving run configs.
+
+    Args:
+        dist (distribution object): ZeroDist, a frozen scipy.stats distribution, or any object with a to_dict() method
+
+    Returns:
+        dict: name of the distribution and its parameters
+    """
+    if hasattr(dist, "to_dict"):
+        return dist.to_dict()
+    # frozen scipy.stats distributions keep the generator (dist.dist) and the arguments they were frozen with
+    if hasattr(dist, "dist") and hasattr(dist, "args"):
+        return {
+            "distribution": dist.dist.name,
+            "args": list(dist.args),
+            "kwds": dict(dist.kwds),
+            "mean": float(dist.mean()),
+            "std": float(dist.std()),
+        }
+    return {"distribution": repr(dist)}
+
+
 class DisturbedVariable:
     """Sets the template for a disturbance variable that contains that variable's distribution (gaussian, uniform, etc.) and its size"""
 
     def __init__(self, distribution, size=None):
         self.distribution = distribution
         self.size = size
+
+    def to_dict(self):
+        return {**describe_distribution(self.distribution), "size": self.size}
 
 
 class ComponentDistribution:
@@ -67,16 +104,32 @@ class ComponentDistribution:
     def __init__(self, variables_dict):
         self.variables = variables_dict  # dictionary of the form: {name: variable, name: variable, etc.}
 
-    def sample(self, *dependencies):
+    def sample(self, *dependencies, rng=None):
         """Gets randomly generated samples for a disturbance distribution.
-        Note: dependencies are state/action/observation information that can be overriden by a subclass-specific sample() method
+        Note: dependencies are state/action/observation information that can be overriden by a subclass-specific sample() method. Overrides must also accept the rng keyword.
+
+        Args:
+            rng (np.random.Generator, optional): Random number generator to draw samples from. Defaults to None, which uses numpy's global random state.
 
         Returns:
             dict: keys are the names of the variables, values are the samples
         """
         return {
-            name: var.distribution.rvs(size=var.size)
+            name: var.distribution.rvs(size=var.size, random_state=rng)
             for name, var in self.variables.items()
+        }
+
+    def to_dict(self):
+        """Describes every variable's distribution, for saving run configs.
+
+        Returns:
+            dict: class name of the component and a dictionary of its variables
+        """
+        return {
+            "class": type(self).__name__,
+            "variables": {
+                name: var.to_dict() for name, var in self.variables.items()
+            },
         }
 
     def logpdf(self, x):
@@ -108,20 +161,43 @@ class Disturbance:
 
 
 class DisturbanceDistribution:
-    def __init__(self, Do, Da, Ds):
+    def __init__(self, Do, Da, Ds, seed=None):
         """
         Args:
             Do (class): Observation (sensor) disturbance distribution. Must be a class that has a sample() method that returns a dictionary with disturbed quantities (str) as keys and disturbance value (float) as values and a logpdf() method that returns a float.
             Da (class): Agent disturbance distribution. Must be a class that has a sample() method that returns a dictionary with disturbed quantities as keys (str) and disturbance value (float) as values and a logpdf() method that returns a float.
             Ds (class): State (environment) distribution. Must be a class that has a sample() method that returns a dictionary with disturbed quantities as keys (str) and disturbance value (float) as values and a logpdf() method that returns a float.
+            seed (int, optional): Seed for the random number generator shared by Do, Da, and Ds. Defaults to None, which gives different samples every run.
         """
         self.Do = Do
         self.Da = Da
         self.Ds = Ds
+        self.seed(seed)
+
+    def seed(self, seed=None):
+        """(Re)starts the random number generator, so the same seed gives the same sequence of disturbances.
+
+        Args:
+            seed (int, optional): Random seed. Defaults to None, which seeds from fresh OS entropy.
+        """
+        self.rng = np.random.default_rng(seed)
+
+    def to_dict(self):
+        """Describes the Do, Da, and Ds distributions, for saving run configs.
+
+        Returns:
+            dict: keys are "Do", "Da", and "Ds"
+        """
+        return {
+            name: describe_distribution(component)
+            for name, component in [("Do", self.Do), ("Da", self.Da), ("Ds", self.Ds)]
+        }
 
     def sample(self, state=None, action=None):
         return Disturbance(
-            self.Do.sample(state), self.Da.sample(action), self.Ds.sample(state, action)
+            self.Do.sample(state, rng=self.rng),
+            self.Da.sample(action, rng=self.rng),
+            self.Ds.sample(state, action, rng=self.rng),
         )
 
     def logpdf(self, x):
@@ -140,7 +216,10 @@ class DisturbanceDistribution:
         fig, ax = plt.subplots()
         # ravel so vector variables (e.g. 8 drum angles) are pooled into one histogram
         samples = np.concatenate(
-            [np.ravel(dist_type.sample()[variable]) for i in range(n_samples)]
+            [
+                np.ravel(dist_type.sample(rng=self.rng)[variable])
+                for i in range(n_samples)
+            ]
         )
         ax.hist(samples, 100)
         ax.set_xlabel(f"{variable} disturbance")

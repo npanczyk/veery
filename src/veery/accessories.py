@@ -46,3 +46,58 @@ def robustness(actual, desired, threshold, percent=True):
         diffs = diffs / np.array(desired)
     rho = np.min(threshold - diffs)
     return rho
+
+
+class CostTracker:
+    """Counts the computational cost of a falsification run. Algorithms update the attributes directly, and vars(cost) gives them as a dict."""
+
+    def __init__(self):
+        self.env_steps = 0  # calls to environment.step
+        self.rollouts = 0  # number of episode simulations
+        self.wall_time_s = 0.0  # time spent in the search loop
+        self.n_failures = 0  # number of failures found
+        self.first_failure_steps = None  # env_steps when the first failure was found
+
+    def record_failure(self):
+        """Marks a failure.
+
+        Returns:
+            int: env_steps so far, i.e. the cost of finding this failure
+        """
+        self.n_failures += 1
+        if self.first_failure_steps is None:
+            self.first_failure_steps = self.env_steps
+        return self.env_steps
+
+
+def rollout_from_snapshot(
+    env, model, snap, disturbance_distribution, get_actual, horizon=None
+):
+    """Runs a rollout of a model from a snapshot until the episode ends or horizon steps have run. Environments can call this from their own rollout_from_snapshot method, which MCTS uses to score nodes.
+
+    Args:
+        env (object): environment implementing set_snapshot, step (gymnasium-style return), profile, state, time, and runtime
+        model (object): model with an SB3-style predict(observation, deterministic) method
+        snap (dict): snapshot of the environment state from env.get_snapshot()
+        disturbance_distribution (DisturbanceDistribution): sampled once per step
+        get_actual (function): takes env and returns the actual output at the current state, compared against env.profile(env.time)
+        horizon (int, optional): maximum number of steps in the rollout. Defaults to None, which runs until the episode ends.
+    Returns:
+        tuple: actual output over rollout, desired output over rollout
+    """
+    observation = env.set_snapshot(snap)
+    actual = []
+    desired = []
+    done = False
+    while (
+        env.time < env.runtime
+        and not done
+        and (horizon is None or len(actual) < horizon)
+    ):
+        action, _ = model.predict(observation, deterministic=True)
+        x = disturbance_distribution.sample(state=env.state, action=action)
+        observation, _, terminated, truncated, _ = env.step(action=action, disturbance=x)
+        actual.append(get_actual(env))
+        desired.append(float(env.profile(env.time)))
+        done = terminated or truncated
+    return actual, desired

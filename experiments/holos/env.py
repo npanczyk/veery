@@ -38,8 +38,17 @@ class Undisturbed(gym.Wrapper):
 
     ZERO_DISTURBANCE = fuzzing.Disturbance(
         xo={"dp": 0, "p": 0, "drum_angles": np.zeros(8)},
-        xa=np.zeros(8),
-        xs=np.zeros(12),
+        xa={"dtheta": np.zeros(8)},
+        # keys must match STATE_ORDER in HolosMulti.step()
+        xs={
+            "nr": 0,
+            "precursors": np.zeros(6),
+            "Tf": 0,
+            "Tm": 0,
+            "Tc": 0,
+            "xe": 0,
+            "i": 0,
+        },
     )
 
     def step(self, action):
@@ -103,11 +112,14 @@ class HolosMulti(gym.Env):
         self.observation_space = gym.spaces.Dict(
             {
                 "dp": gym.spaces.Box(low=-1, high=1, shape=(1,), dtype=np.float32),
-                "p": gym.spaces.Box(low=0, high=1, shape=(1,), dtype=np.float32),
+                # high > 1 because power can briefly overshoot full power
+                "p": gym.spaces.Box(low=0, high=1.1, shape=(1,), dtype=np.float32),
                 "pnext": gym.spaces.Box(low=0, high=1, shape=(1,), dtype=np.float32),
                 "drum_angles": gym.spaces.Box(
                     low=0, high=1, shape=(8,), dtype=np.float32
                 ),
+                "error": gym.spaces.Box(low=-3, high=3, shape=(1,), dtype=np.float32),
+                "ramp": gym.spaces.Box(low=-3, high=3, shape=(1,), dtype=np.float32),
             }
         )
 
@@ -119,7 +131,7 @@ class HolosMulti(gym.Env):
         Args:
             xo (dict): observation disturbance with keys dp, p, and drum_angles
 
-        Returns: dp, p, drum angles, pnext as a dictionary
+        Returns: dp, p, drum angles, pnext, error, ramp as a dictionary
 
         MUST CALL THIS FUNCTION BEFORE setting _last_observation or indexing will be off!
         """
@@ -129,6 +141,8 @@ class HolosMulti(gym.Env):
         noisy_drum_angles = scale(self._drum_angles + xo["drum_angles"], "drum_angles")
         # fuzz the current power
         noisy_power = self._p + xo["p"]
+        # get prescribed power for this step
+        expected_p = self.profile(self.time)
 
         if reset:
             # always assume a steady state start
@@ -146,6 +160,14 @@ class HolosMulti(gym.Env):
             "p": np.array([noisy_power], dtype=np.float32),
             "pnext": np.array([self._pnext], dtype=np.float32),
             "drum_angles": noisy_drum_angles.astype(np.float32),
+            # scale by 100 so a 1% tracking error (or a 1%/step ramp) maps to 1
+            # clip at 3 so the whole range up to the 3% termination threshold is visible
+            "error": np.array(
+                [np.clip((expected_p - noisy_power) * 100, -3, 3)], dtype=np.float32
+            ),
+            "ramp": np.array(
+                [np.clip((self._pnext - expected_p) * 100, -3, 3)], dtype=np.float32
+            ),
         }
 
     def _log_history(self, observation, init=False):
@@ -174,9 +196,10 @@ class HolosMulti(gym.Env):
 
     def mask_drums(self):
         valid_maskings = tuple(range(self.max_failed_drums + 1))
-        num_masks = np.random.choice(valid_maskings)
+        # use the env's own generator so reset(seed=...) makes drum failures reproducible
+        num_masks = self.np_random.choice(valid_maskings)
         self.masks = np.ones(8)
-        mask_indices = np.random.choice(8, size=num_masks, replace=False)
+        mask_indices = self.np_random.choice(8, size=num_masks, replace=False)
         self.masks[mask_indices] = 0
         return
 
@@ -214,8 +237,10 @@ class HolosMulti(gym.Env):
         real_action = (
             descale(action, "dtheta") + disturbance.xa["dtheta"]
         ) * self.masks
+        # get the end-of-step drum angles, clipped to physical bounds
+        new_drum_angles = np.clip(self._drum_angles + real_action, 0, 180)
         # get the linearly interpolated function for the drums
-        drum_forcers = self.pke.drum_forcing(self._drum_angles, real_action)
+        drum_forcers = self.pke.drum_forcing(self._drum_angles, new_drum_angles)
         # update the environment state
         # solve PKE
         sol = solve_ivp(self.pke.reactor_dae, [0, 1], self.state, args=drum_forcers)
@@ -229,10 +254,7 @@ class HolosMulti(gym.Env):
         # get the next desired power from the profile
         self._pnext = self.profile(self.time + self.dt)
         # update the drum angles
-        self._drum_angles += real_action  # unscaled drum angles + real action
-        self._drum_angles = np.clip(
-            self._drum_angles, 0, 180
-        )  # makes sure action leaves drums within physical bounds
+        self._drum_angles = new_drum_angles
         # get the observation
         observation = self._get_observation(xo=disturbance.xo)
         # log the step in history
@@ -256,18 +278,31 @@ class HolosMulti(gym.Env):
             {},
         )  # return empty dict for info
 
-    def calc_reward(self, current_power, desired_power):
+    def calc_reward(self, current_power, desired_power, margin=2):
         """Returns reward and whether the episode is terminated."""
-        # First component: give reward to stay in the correct range
-        # diff used to be 100 * abs(current - desired), but since we changed from SPU to fractional power, we increased this by a factor of 100
-        diff = 1e4 * abs(current_power - desired_power)
-        reward = 2 - diff
+        # Define a penalty based on how close to the desired power the RL gets
+        # Bigger difference means bigger penalty
+        error = abs(current_power - desired_power)
+        power_reward = 5 * np.exp(-abs(error) / 2e-3)
+        # Define a boundary penalty if the RL gets too close to the end range. Default value is set by margin, which is 2 degrees. Penalty increases quadratically as the drum angle approaches 0 or 180 (either end range). Max penalty of 0.125 so that if all 8 drums are maxxed out, the penalty is 1.
+        boundary_penalty = 0
+        # Iterate over drum angles
+        for d in self._drum_angles:
+            # Define x as the distance to either boundary, based on whether 0 or 180 is closer
+            x = min(d, 180 - d)
+            # If x is within the margin zone, get the penalty value based on quadratic equation. Closer to 0, higher penalty. Denominator normalizes to 0.125 penalty at 0. If drums go beyond limits, the boundary penalty will make the reward negative and the RL will probably terminate the run.
+            # TO-DO: add a way to track this!
+            if x < margin:
+                penalty = (x - margin) ** 2 / ((margin**2) * 8)
+                boundary_penalty += penalty
 
-        # give a punish outside bounds if in train mode
+        # boundary penalty maxes out at 1 if all drums are at limits
+        # otherwise early termination can beat surviving with negative reward
+        reward = power_reward + (1 - boundary_penalty)
         terminated = False
-        if self.training and (
-            diff > 5 or self._drum_angles.min() <= 0 or self._drum_angles.max() >= 180
-        ):
+
+        # if the error is greater than 3%, terminate the run because we don't want it learning that behavior and it already violated our safety margin
+        if self.training and (error > 0.03):
             reward -= 100
             terminated = True
 
@@ -310,28 +345,25 @@ class HolosMulti(gym.Env):
         # re-generate the observation dict here to prevent future corruptions from modifying an attribute
         return {k: v.copy() for k, v in snap["observation"].items()}
 
-    def rollout_from_snapshot(self, model, snap, disturbance_distribution):
+    def rollout_from_snapshot(self, model, snap, disturbance_distribution, horizon=None):
         """Runs a rollout of a pretrained model from a snapshot.
 
         Args:
             model (sb3.PPO model object): loaded pre-trained model used on the entire rollout
             snapshot (dict): snapshot of the environment state
             disturbance_distribution (Disturbance object from fuzzing.py)
+            horizon (int, optional): maximum number of steps in the rollout. Defaults to None, which runs until the episode ends.
         Returns:
             tuple: actual power over rollout, desired power over rollout
         """
-        observation = self.set_snapshot(snap)
-        actual_power = []
-        desired_power = []
-        done = False
-        while self.time < self.runtime and not done:
-            action, _ = model.predict(observation, deterministic=True)
-            x = disturbance_distribution.sample(state=self.state, action=action)
-            observation, _, terminated, truncated, _ = self.step(action, disturbance=x)
-            actual_power.append(self._p)
-            desired_power.append(float(self.profile(self.time)))
-            done = terminated or truncated
-        return actual_power, desired_power
+        return accessories.rollout_from_snapshot(
+            self,
+            model,
+            snap,
+            disturbance_distribution,
+            get_actual=lambda env: env._p,
+            horizon=horizon,
+        )
 
     def state_robustness(self, threshold, percent=True):
         """Gets the robustness of the current state
@@ -344,7 +376,7 @@ class HolosMulti(gym.Env):
             self._p, self.profile(self.time), threshold, percent=percent
         )
 
-    def render(self, save=True):
+    def render(self, save=False):
         """Converts the history list of lists into a dataframe."""
         run_history = np.array(self.history)
         column_names = [
