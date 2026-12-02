@@ -14,13 +14,20 @@ class ZeroDist:
     def rvs(self, size=None, random_state=None):
         """Samples from a "zero distribution" (deterministic)
 
+        Draws (and discards) one standard normal per sample from random_state, the same as a Gaussian would, so a
+        variable uses the same random numbers whether its sigma is 0 or not. Otherwise turning one disturbance on
+        would shift the draws of every variable sampled after it, and the same seed would no longer give the same
+        disturbances to the others.
+
         Args:
             size (int, optional): Number of samples to be drawn. Defaults to None.
-            random_state (np.random.Generator, optional): Unused, just needed to match the scipy.stats interface. Defaults to None.
+            random_state (np.random.Generator, optional): Generator to draw the discarded samples from. Defaults to None, which draws nothing.
 
         Returns:
             Numpy array or float: Random samples
         """
+        if random_state is not None:
+            random_state.standard_normal(size)
         if size:
             return np.zeros(size)
         else:

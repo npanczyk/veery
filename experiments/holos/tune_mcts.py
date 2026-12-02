@@ -24,7 +24,7 @@ from helpers import load_trained_model
 
 # same setup as holos_tutorial.ipynb
 PROFILE = "test"
-MODEL_NAME = "exp__seed14"
+MODEL_NAME = "pkefix__seed0"  # retrained on the fixed pke.py model (the "exp_" models used the Tf - Tc typo)
 # chosen by calibrate_threshold.py with observation noise only, on the pke.py model before the fuel heat balance fix
 # (p_fail ~3e-3). Recalibrate for the fixed model and the final disturbances in make_disturbance_dist
 THRESHOLD = 0.05

@@ -508,14 +508,18 @@ def check_state_noise(
     variable="Tc",
     values=(1, 2, 5),
     units="K",
+    seeds=tuple(range(10)),
     naive_m=300,
 ):
     """Runs the signal check at each noise level on one state variable, measures naive failure rates, and overlays them on the run without state noise in results/signal_check/<variable>.
+
+    Every level and the reference use the same seeds. Since a zero-sigma disturbance uses the same random draws as a nonzero one (fuzzing.ZeroDist), each seed gives every run the same observation and actuator noise, so the levels are compared on matched noise.
 
     Args:
         variable (str, optional): State variable to perturb, by its disturbances.Ds name. Defaults to "Tc".
         values (tuple, optional): Noise levels (std per step). Defaults to (1, 2, 5).
         units (str, optional): Units of the noise levels, for labels. Defaults to "K".
+        seeds (tuple, optional): Seeds for every run, including the reference. Defaults to 0-9.
         naive_m (int, optional): Naive rollouts per failure rate. Defaults to 300.
 
     Returns:
@@ -523,15 +527,14 @@ def check_state_noise(
     """
     figures_path = RESULTS_PATH / variable
     figures_path.mkdir(parents=True, exist_ok=True)
-    # the reference run without state noise, at the same scoring settings
-    if not (BASE_PATH / "signal_check.csv").exists():
-        main(results_path=BASE_PATH, plot=False)
+    # the reference run without state noise, at the same scoring settings and seeds
+    main(seeds=seeds, results_path=BASE_PATH, plot=False)
     # the noise level is ordered: gray reference, then one blue ramp
     ramp = ["#86b6ef", "#2a78d6", "#104281", "#0d366b"]
     runs = [(f"{sigma_label(SIGMA_DTHETA)}, no state noise", BASE_PATH, MUTED_INK)]
     for value, color in zip(values, ramp):
         folder = RESULTS_PATH / f"{variable}_{value:g}"
-        main(state_sigmas={variable: value}, results_path=folder, plot=False)
+        main(state_sigmas={variable: value}, seeds=seeds, results_path=folder, plot=False)
         runs.append((f"+ {variable} noise σ = {value:g} {units}", folder, color))
 
     rates = []

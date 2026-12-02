@@ -95,6 +95,28 @@ def test_DisturbanceDistribution_different_seeds(Do, Da, Ds):
     assert not np.array_equal(D1.sample().xo["angles"], D2.sample().xo["angles"])
 
 
+@pytest.mark.parametrize("size", [None, 8])
+def test_zerodist_uses_same_draws_as_gaussian(size):
+    # a zero-sigma variable advances the generator exactly as a Gaussian one would
+    rng_zero, rng_gauss = np.random.default_rng(0), np.random.default_rng(0)
+    ZeroDist().rvs(size=size, random_state=rng_zero)
+    gaussian(3.0).rvs(size=size, random_state=rng_gauss)
+    assert rng_zero.bit_generator.state == rng_gauss.bit_generator.state
+
+
+@pytest.mark.parametrize("sigma", [1e-9, 5.0])
+def test_turning_on_a_disturbance_keeps_other_draws(Do, Da, sigma):
+    # the same seed gives the same observation draws whether a state disturbance is off or on
+    off = DisturbanceDistribution(Do, Da, ComponentDistribution({"temp": DisturbedVariable(gaussian(0), 1)}), seed=0)
+    on = DisturbanceDistribution(Do, Da, ComponentDistribution({"temp": DisturbedVariable(gaussian(sigma), 1)}), seed=0)
+    for _ in range(5):
+        x_off, x_on = off.sample(), on.sample()
+        assert np.array_equal(x_off.xo["angles"], x_on.xo["angles"])
+        assert np.array_equal(x_off.xo["power"], x_on.xo["power"])
+        assert np.all(x_off.xs["temp"] == 0)
+        assert np.all(x_on.xs["temp"] != 0)
+
+
 @pytest.fixture(scope="session")
 def save_path(tmp_path_factory):
     path = tmp_path_factory.mktemp("results")
