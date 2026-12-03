@@ -15,27 +15,43 @@ from veery.naive import direct_falsify
 import env
 import profiles
 from helpers import load_trained_model
-from tune_mcts import MODEL_NAME, PROFILE, make_disturbance_dist
+from tune_mcts import (
+    MODEL_NAME,
+    OBS_DRIFT,
+    PROFILE,
+    SIGMA_DTHETA,
+    STUDIES,
+    make_disturbance_dist,
+    study_disturbance_dist,
+)
 
 # no rollout deviates by 100%, so no rollout stops early
 UNREACHABLE_THRESHOLD = 1.0
 
 
-def max_deviations(seed, m):
+def max_deviations(seed, m, sigma_dtheta=SIGMA_DTHETA, obs_drift=OBS_DRIFT, study=None):
     """Max fractional deviation from the profile of each of m naive rollouts.
 
     Args:
         seed (int): Seed for direct_falsify
         m (int): Number of rollouts
+        sigma_dtheta (float, optional): Actuator noise on each drum's rate, in deg/step. Defaults to SIGMA_DTHETA.
+        obs_drift (bool, optional): True to make the power observation noise a drifting sensor bias (HolosMulti obs_drift). Defaults to OBS_DRIFT.
+        study (str, optional): Name of a power-only study in tune_mcts.STUDIES, whose disturbances and obs_drift replace sigma_dtheta and obs_drift. Defaults to None.
 
     Returns:
         pd.DataFrame: seed, rollout, and max_dev for each rollout
     """
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
+    if study is None:
+        dist = make_disturbance_dist(sigma_dtheta=sigma_dtheta)
+    else:
+        dist = study_disturbance_dist(STUDIES[study])
+        obs_drift = STUDIES[study]["obs_drift"]
     out = direct_falsify(
-        environment=env.HolosMulti(**testing_kwargs),
+        environment=env.HolosMulti(**testing_kwargs, obs_drift=obs_drift),
         model=load_trained_model(MODEL_NAME),
-        disturbance_dist=make_disturbance_dist(),
+        disturbance_dist=dist,
         m=m,
         threshold=UNREACHABLE_THRESHOLD,
         percent=True,
@@ -104,28 +120,47 @@ def plot_survival(table, results_path, target=(1e-3, 1e-2)):
     plt.close(fig)
 
 
-def main(m_per_seed=1250, seeds=(200, 201, 202, 203), target_p_fail=3e-3):
-    """Runs naive rollouts on each seed in parallel and saves max_dev.csv, p_fail_by_threshold.csv, and p_fail_by_threshold.png to results/calibration.
+def main(
+    m_per_seed=1250,
+    seeds=(200, 201, 202, 203),
+    target_p_fail=3e-3,
+    sigma_dtheta=SIGMA_DTHETA,
+    results_path=None,
+    obs_drift=OBS_DRIFT,
+    study=None,
+):
+    """Runs naive rollouts on each seed in parallel and saves max_dev.csv, p_fail_by_threshold.csv, and p_fail_by_threshold.png to results_path.
 
     Args:
         m_per_seed (int, optional): Rollouts per seed. Defaults to 1250.
         seeds (tuple, optional): Seeds, one process each. Defaults to (200, 201, 202, 203), which the tuning seeds don't use.
         target_p_fail (float, optional): Failure probability to suggest a threshold for. Defaults to 3e-3.
+        sigma_dtheta (float, optional): Actuator noise on each drum's rate, in deg/step. Defaults to SIGMA_DTHETA.
+        results_path (str, optional): Folder for the results. Defaults to None, which uses "results/calibration", or "results/calibration/<study>" for a study.
+        obs_drift (bool, optional): True to make the power observation noise a drifting sensor bias (HolosMulti obs_drift). Defaults to OBS_DRIFT.
+        study (str, optional): Name of a power-only study in tune_mcts.STUDIES to calibrate, which replaces sigma_dtheta and obs_drift. Defaults to None.
 
     Returns:
         pd.DataFrame: p_fail at each threshold
     """
-    results_path = Path("results/calibration")
+    if results_path is None:
+        results_path = "results/calibration" if study is None else f"results/calibration/{study}"
+    results_path = Path(results_path)
     results_path.mkdir(parents=True, exist_ok=True)
 
     with Pool(len(seeds)) as pool:
-        dfs = pool.starmap(max_deviations, [(seed, m_per_seed) for seed in seeds])
+        dfs = pool.starmap(
+            max_deviations,
+            [(seed, m_per_seed, sigma_dtheta, obs_drift, study) for seed in seeds],
+        )
     max_dev = pd.concat(dfs, ignore_index=True)
     max_dev.to_csv(results_path / "max_dev.csv", index=False)
 
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
     episode_length = env.HolosMulti(**testing_kwargs).episode_length
-    thresholds = np.round(np.arange(0.02, 0.1001, 0.001), 4)
+    # up to the largest deviation seen, so larger noise levels are covered
+    upper = max(0.1, max_dev["max_dev"].max())
+    thresholds = np.round(np.arange(0.02, upper + 0.001, 0.001), 4)
     table = p_fail_by_threshold(max_dev["max_dev"].values, thresholds, episode_length)
     table.to_csv(results_path / "p_fail_by_threshold.csv", index=False)
     plot_survival(table, results_path)

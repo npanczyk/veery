@@ -28,9 +28,11 @@ from helpers import load_trained_model
 from tune_mcts import (
     FIXED,
     MODEL_NAME,
+    OBS_DRIFT,
     PROFILE,
     SIGMA_DTHETA,
     THRESHOLD,
+    TIE_BREAK_LAMBDA,
     make_disturbance_dist,
 )
 
@@ -394,6 +396,7 @@ def main(
     state_sigmas=None,
     results_path=BASE_PATH,
     plot=True,
+    obs_drift=OBS_DRIFT,
 ):
     """Runs the signal check at one actuator noise level, with and without common random numbers, saves the results to results_path, and redraws the comparison figures.
 
@@ -410,6 +413,7 @@ def main(
         state_sigmas (dict, optional): State noise per step keyed by disturbances.Ds names, e.g. {"Tc": 2}. Defaults to None, meaning no state noise.
         results_path (Path, optional): Folder for signal_check.csv and sibling_scores.npz. Defaults to BASE_PATH (results/signal_check/base).
         plot (bool, optional): True to draw this run's figures in results_path afterwards. Defaults to True.
+        obs_drift (bool, optional): True to make the power observation noise a drifting sensor bias (HolosMulti obs_drift). Defaults to OBS_DRIFT.
 
     Returns:
         pd.DataFrame: one row per common random numbers setting, seed, and depth
@@ -426,13 +430,13 @@ def main(
                 c=0,
                 k=0,
                 alpha=0,
-                lam=FIXED["lambda"],
+                lam=TIE_BREAK_LAMBDA,
                 max_children=n_children,
                 disturbance_dist=make_disturbance_dist(
                     sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas or {}
                 ),
                 k_max=0,
-                environment=env.HolosMulti(**testing_kwargs),
+                environment=env.HolosMulti(**testing_kwargs, obs_drift=obs_drift),
                 model=model,
                 threshold=threshold,
                 percent=True,
@@ -493,7 +497,7 @@ def naive_failure_rate(state_sigmas, sigma_dtheta=SIGMA_DTHETA, m=300, threshold
     """
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
     out = direct_falsify(
-        environment=env.HolosMulti(**testing_kwargs),
+        environment=env.HolosMulti(**testing_kwargs, obs_drift=OBS_DRIFT),
         model=load_trained_model(MODEL_NAME),
         disturbance_dist=make_disturbance_dist(sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas),
         m=m,

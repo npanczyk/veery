@@ -6,7 +6,6 @@ import pandas as pd
 import os
 import json
 import pickle
-import time
 from contextlib import contextmanager
 from datetime import datetime
 from veery.accessories import robustness, CostTracker
@@ -589,7 +588,7 @@ def run_MCTS(
         disturbance_dist.seed(seed)
     tree = alg.initialize_tree(seed=seed)
 
-    t0 = time.perf_counter()
+    alg.cost.start()
     iterations_run = 0
     for i in tqdm(range(alg.k_max)):
         if tree[0].is_dead(alg.max_children):
@@ -607,7 +606,7 @@ def run_MCTS(
             break
         if max_env_steps is not None and alg.cost.env_steps >= max_env_steps:
             break
-    alg.cost.wall_time_s = time.perf_counter() - t0
+    alg.cost.stop()
 
     # tree shape, e.g. a search that never branches has root_children == 1 and max_depth == tree_size - 1
     tree_shape = {
@@ -617,7 +616,7 @@ def run_MCTS(
     }
     with open(f"{results_path}/cost.json", "w") as f:
         json.dump(
-            {**vars(alg.cost), "iterations_run": iterations_run, **tree_shape},
+            {**alg.cost.as_dict(), "iterations_run": iterations_run, **tree_shape},
             f,
             indent=4,
         )

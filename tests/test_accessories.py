@@ -92,3 +92,24 @@ def test_cost_tracker_record_failure():
     # first_failure_steps keeps the first failure, n_failures counts all of them
     assert cost.first_failure_steps == 4
     assert cost.n_failures == 2
+
+
+def test_cost_tracker_timing():
+    cost = CostTracker()
+    cost.start()
+    cost.record_failure()
+    first = cost.first_failure_time_s
+    cost.record_failure()
+    cost.stop()
+    # the first failure's time is kept, and comes before the end of the search
+    assert cost.first_failure_time_s == first
+    assert 0 <= first <= cost.wall_time_s
+    # the private clock isn't reported
+    assert set(cost.as_dict()) == {
+        "env_steps",
+        "rollouts",
+        "wall_time_s",
+        "n_failures",
+        "first_failure_steps",
+        "first_failure_time_s",
+    }

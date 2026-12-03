@@ -69,6 +69,7 @@ class HolosMulti(gym.Env):
         max_failed_drums=1,
         dt=1,
         save_dir="results",
+        obs_drift=False,
     ):
         """Initializes the HolosMulti environment
 
@@ -79,8 +80,10 @@ class HolosMulti(gym.Env):
             max_failed_drums (int): The maximum number of drums allowed to randomly fail.
             dt (int, optional): Number of seconds in a step. Defaults to 1 second.
             save_dir (str, optional): Directory to save the run.
+            obs_drift (bool, optional): True to make the power observation disturbance a drifting sensor bias: each step's xo["p"] is added to a running bias instead of replacing the last step's noise. Defaults to False.
         """
         self.profile = profile
+        self.obs_drift = obs_drift
         self.episode_length = episode_length
         self.training = training
         if training:
@@ -214,6 +217,7 @@ class HolosMulti(gym.Env):
         self._drum_angles = np.array([77.8] * 8)
         self.state = self.pke.get_initial_conditions()
         self.pke.dT_in = 0.0  # no inlet temperature disturbance at steady state
+        self._p_bias = 0.0  # no power sensor drift at the start
         # reminder for state shape: [n_r, c1, c2, c3, c4, c5, c6, Tf, Tm, Tc, xe, i]
         self._p, *_ = (
             self.state
@@ -259,7 +263,12 @@ class HolosMulti(gym.Env):
         # update the drum angles
         self._drum_angles = new_drum_angles
         # get the observation
-        observation = self._get_observation(xo=disturbance.xo)
+        xo = disturbance.xo
+        if self.obs_drift:
+            # the sensor bias accumulates, so the controller tracks a drifting reading and the actual power is off by the bias
+            self._p_bias += xo["p"]
+            xo = {**xo, "p": self._p_bias}
+        observation = self._get_observation(xo=xo)
         # log the step in history
         self._log_history(observation=observation, init=False)
         self._last_observation = observation
@@ -329,6 +338,7 @@ class HolosMulti(gym.Env):
             "observation": {k: v.copy() for k, v in self._last_observation.items()},
             "last_history_row": list(self.history[-1]),
             "dT_in": self.pke.dT_in,
+            "_p_bias": self._p_bias,
         }
 
     def set_snapshot(self, snap):
@@ -345,6 +355,7 @@ class HolosMulti(gym.Env):
         self._drum_angles = snap["_drum_angles"].copy()
         self.masks = snap["masks"].copy()
         self.pke.dT_in = snap.get("dT_in", 0.0)
+        self._p_bias = snap.get("_p_bias", 0.0)
         self.history = [list(snap["last_history_row"])]
         self._last_observation = {k: v.copy() for k, v in snap["observation"].items()}
         # re-generate the observation dict here to prevent future corruptions from modifying an attribute

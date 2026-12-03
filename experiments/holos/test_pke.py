@@ -84,6 +84,32 @@ def test_env_inlet_snapshot():
     assert e.pke.dT_in == 5.0
 
 
+def test_env_obs_drift_snapshot():
+    import env
+    import profiles
+    from veery.fuzzing import Disturbance
+
+    def disturbance(p):
+        xs = {"nr": 0.0, "precursors": np.zeros(6), "Tf": 0.0, "Tm": 0.0, "Tc": 0.0, "xe": 0.0, "i": 0.0}
+        return Disturbance(xo={"p": p, "drum_angles": np.zeros(8)}, xa={"dtheta": np.zeros(8)}, xs=xs)
+
+    _, kw = profiles.get_profile(name="test", max_failed_drums=0)
+    e = env.HolosMulti(**kw, obs_drift=True)
+    e.reset(seed=0)
+    # the observed power is off by the running sum of the p disturbances
+    obs, *_ = e.step(np.zeros(8), disturbance(0.01))
+    obs, *_ = e.step(np.zeros(8), disturbance(0.02))
+    assert e._p_bias == pytest.approx(0.03)
+    assert obs["p"].item() == pytest.approx(e._p + 0.03, abs=1e-6)
+    snap = e.get_snapshot()
+    e.step(np.zeros(8), disturbance(0.05))
+    e.set_snapshot(snap)
+    assert e._p_bias == pytest.approx(0.03)
+    # a new episode starts without drift
+    e.reset(seed=0)
+    assert e._p_bias == 0.0
+
+
 def test_outlet_temperature(reactor):
     # Kochunas et al. 2020 Table 3 reports a 849.1 C (1122.25 K) outlet from SAM. The lumped model's flow
     # parameters give a ~17 K lower outlet, so only check that it's close
