@@ -28,7 +28,6 @@ temperature (Table 3 of the report; ANL/NSE-22/4 Table 3-1), rather than back-so
 import time
 import numpy as np
 import pandas as pd
-from scipy.interpolate import interp1d
 
 
 class HolosPK:
@@ -154,7 +153,9 @@ class HolosPK:
         return rho
 
     def drum_forcing(self, drum_angles, new_drum_angles, time=1):
-        """Creates a list of interpolator functions for drum angles over a time step determined by time.
+        """Describes the drums moving linearly from drum_angles to new_drum_angles over a time step determined by time.
+
+        Plain arithmetic instead of scipy's interp1d: reactor_dae evaluates the angles ~150 times per step, and interp1d's input checks were most of a rollout's run time.
 
         Args:
             drum_angles (list): list of current drum angles, in degrees
@@ -162,29 +163,27 @@ class HolosPK:
             time (int, optional): duration of a single control step in seconds. Defaults to 1 second.
 
         Returns:
-            list: a list of interpolator functions (functions of time)
+            tuple: starting drum angles in degrees and drum rates in deg/s, so the angles at time t are start_angles + rates * t
         """
-        drum_forcers = []
-        for drum_angle, new_angle in zip(drum_angles, new_drum_angles):
-            drum_forcers.append(interp1d([0, time], [drum_angle, new_angle]))
+        start_angles = np.asarray(drum_angles, dtype=float)
+        rates = (np.asarray(new_drum_angles, dtype=float) - start_angles) / time
+        return start_angles, rates
 
-        assert len(drum_forcers) == len(drum_angles)  # sanity check
-        return drum_forcers
-
-    def reactor_dae(self, t, state, *drum_forcers):
+    def reactor_dae(self, t, state, start_angles, rates):
         """Calculates derivatives for reactor state update.
 
         Args:
-            t (float): time
+            t (float): time since the start of the step, in seconds
             state (tuple): current (at time t) state vector for the reactor
-            drum_forcers (list): list of drum forcer interpolated functions (in order)
+            start_angles (np.ndarray): drum angles at the start of the step in degrees (in order), from drum_forcing
+            rates (np.ndarray): drum rates over the step in deg/s (in order), from drum_forcing
 
         Returns:
             list: state derivatives
         """
         n_r, c1, c2, c3, c4, c5, c6, Tf, Tm, Tc, xe, i = state
-        # get the updated drum angles after action is taken using interpolated functions
-        drum_angles = np.array([f(t) for f in drum_forcers])
+        # drum angles at time t, moving linearly over the step
+        drum_angles = start_angles + rates * t
         rho = self.calc_reactivity(state, drum_angles)
         precursor_concentrations = np.array([c1, c2, c3, c4, c5, c6])
 

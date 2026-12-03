@@ -25,14 +25,13 @@ from helpers import load_trained_model
 # same setup as holos_tutorial.ipynb
 PROFILE = "test"
 MODEL_NAME = "pkefix__seed0"  # retrained on the fixed pke.py model (the "exp_" models used the Tf - Tc typo)
-# chosen by calibrate_threshold.py with observation noise only, on the pke.py model before the fuel heat balance fix
-# (p_fail ~3e-3). Recalibrate for the fixed model and the final disturbances in make_disturbance_dist
+# calibrate_threshold.py on MODEL_NAME with make_disturbance_dist() (observation, actuator, and inlet temperature noise),
+# 5000 rollouts: p_fail 2e-3 (10 failures) at 0.05, 3e-3 (15 failures) at 0.049. Recalibrate if the model or disturbances change
 THRESHOLD = 0.05
 # actuator noise on each drum's rate (deg/step), 10% of the 0.5 deg/s max drum rate. Provisional, pending signal_check.py
 SIGMA_DTHETA = 0.05
-# std of the noise added to reactor state variables each step, keyed by the disturbances.Ds names (nr, precursors, Tf, Tm, Tc, xe, i).
-# Coolant temperature noise (K, e.g. {"Tc": 2}) stands in for helium inlet temperature and flow fluctuations.
-# Empty until signal_check.check_state_noise picks a value
+# std of the noise added to reactor state variables each step, keyed by the disturbances.Ds names (T_in, nr, precursors, Tf, Tm, Tc, xe, i).
+# T_in is an offset on the coolant inlet temperature (K), drawn fresh each step, standing in for helium inlet temperature fluctuations
 STATE_SIGMAS = {"T_in": 0.5}
 # hyperparameters held fixed (not tuned) for every candidate, trial, and pilot run.
 # lambda: the per-step disturbance loglikelihood varies by ~2 between siblings while robustness differs by ~1e-3, so 1e-6 only breaks ties
@@ -75,12 +74,11 @@ def make_disturbance_dist(sigma_dtheta=SIGMA_DTHETA, state_sigmas=STATE_SIGMAS):
 
     Args:
         sigma_dtheta (float, optional): Std of the noise added to each drum's commanded rate, in deg/step. Defaults to SIGMA_DTHETA. 0 gives no actuator noise.
-        state_sigmas (dict, optional): Std of the noise added to each state variable per step, keyed by the disturbances.Ds names (e.g. {"Tc": 2}); variables left out get none. Defaults to None, which uses STATE_SIGMAS.
+        state_sigmas (dict, optional): Std of the noise added to each state variable per step, keyed by the disturbances.Ds names (e.g. {"T_in": 0.5}); variables left out get none. Defaults to STATE_SIGMAS. {} gives no state noise.
 
     Returns:
         DisturbanceDistribution: the disturbance distribution
     """
-    state_sigmas = STATE_SIGMAS if state_sigmas is None else state_sigmas
     return DisturbanceDistribution(
         Do=disturbances.Do(sigma_p=0.005, sigma_drum=0.005),
         Da=disturbances.Da(sigma_dtheta=sigma_dtheta),
