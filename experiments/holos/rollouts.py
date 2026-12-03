@@ -1,7 +1,7 @@
 import numpy as np
 from pathlib import Path
 import stable_baselines3 as sb3
-from veery.direct_falsification import direct_falsify
+from veery.naive import direct_falsify
 import env
 import profiles
 import numpy as np

@@ -33,7 +33,7 @@ SIGMA_DTHETA = 0.05
 # std of the noise added to reactor state variables each step, keyed by the disturbances.Ds names (nr, precursors, Tf, Tm, Tc, xe, i).
 # Coolant temperature noise (K, e.g. {"Tc": 2}) stands in for helium inlet temperature and flow fluctuations.
 # Empty until signal_check.check_state_noise picks a value
-STATE_SIGMAS = {}
+STATE_SIGMAS = {"T_in": 0.5}
 # hyperparameters held fixed (not tuned) for every candidate, trial, and pilot run.
 # lambda: the per-step disturbance loglikelihood varies by ~2 between siblings while robustness differs by ~1e-3, so 1e-6 only breaks ties
 # horizon: scoring rollouts stop after 20 steps instead of running to the end of the episode
@@ -70,7 +70,7 @@ PILOT_CANDIDATES = {
 NAIVE = "naive"
 
 
-def make_disturbance_dist(sigma_dtheta=SIGMA_DTHETA, state_sigmas=None):
+def make_disturbance_dist(sigma_dtheta=SIGMA_DTHETA, state_sigmas=STATE_SIGMAS):
     """Disturbance distribution from holos_tutorial.ipynb (observation noise) plus actuator noise on the drum rates and state noise.
 
     Args:

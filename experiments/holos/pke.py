@@ -71,6 +71,7 @@ class HolosPK:
         self.M_c = 500  # mass of coolant
         self.heat_f = 0.96  # q in paper, fraction of heat deposited in fuel
         self.T_in = 863.15  # coolant inlet temp in K (590 C, Kochunas et al. 2020 Table 3)
+        self.dT_in = 0.0  # disturbance offset on the inlet temp in K, set by the env each step (0 at steady state)
         self.K_fm = 1.17e6  # W/K heat transfer coefficient fuel to moderator
         self.K_mc = 2.16e5  # W/K heat transfer coefficient moderator to coolant
         self.M_dot = 17.5  # kg/s, mass flow rate
@@ -213,7 +214,8 @@ class HolosPK:
 
         # get d(coolant temp)
         d_Tc = (
-            self.K_mc * (Tm - Tc) - 2 * self.M_dot * self.cp_c * (Tc - self.T_in)
+            self.K_mc * (Tm - Tc)
+            - 2 * self.M_dot * self.cp_c * (Tc - (self.T_in + self.dT_in))
         ) / (self.M_c * self.cp_c)
 
         # Xenon and Iodine dynamics

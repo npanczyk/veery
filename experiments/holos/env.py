@@ -213,6 +213,7 @@ class HolosMulti(gym.Env):
         # we do NOT fuzz the initial conditions here, always assume same IC
         self._drum_angles = np.array([77.8] * 8)
         self.state = self.pke.get_initial_conditions()
+        self.pke.dT_in = 0.0  # no inlet temperature disturbance at steady state
         # reminder for state shape: [n_r, c1, c2, c3, c4, c5, c6, Tf, Tm, Tc, xe, i]
         self._p, *_ = (
             self.state
@@ -241,6 +242,8 @@ class HolosMulti(gym.Env):
         new_drum_angles = np.clip(self._drum_angles + real_action, 0, 180)
         # get the linearly interpolated function for the drums
         drum_forcers = self.pke.drum_forcing(self._drum_angles, new_drum_angles)
+        # inlet temperature offset for this step (white noise: each step's draw), 0 for disturbances without a T_in entry
+        self.pke.dT_in = disturbance.xs.get("T_in", 0.0)
         # update the environment state
         # solve PKE
         sol = solve_ivp(self.pke.reactor_dae, [0, 1], self.state, args=drum_forcers)
@@ -325,6 +328,7 @@ class HolosMulti(gym.Env):
             "masks": self.masks.copy(),
             "observation": {k: v.copy() for k, v in self._last_observation.items()},
             "last_history_row": list(self.history[-1]),
+            "dT_in": self.pke.dT_in,
         }
 
     def set_snapshot(self, snap):
@@ -340,6 +344,7 @@ class HolosMulti(gym.Env):
         self._dp = snap["_dp"]
         self._drum_angles = snap["_drum_angles"].copy()
         self.masks = snap["masks"].copy()
+        self.pke.dT_in = snap.get("dT_in", 0.0)
         self.history = [list(snap["last_history_row"])]
         self._last_observation = {k: v.copy() for k, v in snap["observation"].items()}
         # re-generate the observation dict here to prevent future corruptions from modifying an attribute

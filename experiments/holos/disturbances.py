@@ -34,9 +34,11 @@ class Ds(ComponentDistribution):
         sigma_Tc=0,  # coolant temperature
         sigma_xe=0,  # xenon concentration
         sigma_i=0,  # iodine concentration
+        sigma_T_in=0,  # coolant inlet temperature offset in K (a boundary condition, not a state: the env applies it each step)
     ):
         super().__init__(
             {
+                "T_in": DisturbedVariable(gaussian(sigma_T_in)),
                 "nr": DisturbedVariable(gaussian(sigma_nr)),
                 "precursors": DisturbedVariable(gaussian(sigma_precursors), size=6),
                 "Tf": DisturbedVariable(gaussian(sigma_Tf)),
