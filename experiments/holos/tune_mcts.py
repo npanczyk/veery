@@ -445,7 +445,7 @@ def main(
     study = dict(STUDIES[study_key])
     if max_env_steps is not None:
         study["max_env_steps"] = max_env_steps
-    # "per_step" keeps these apart from the earlier power_<study_key> studies, whose second objective was the raw path loglikelihood
+    # "per_step" keeps these apart from the earlier power_<study_key> studies, whose second objective was the raw path loglikelihood (archived in results/pre_per_step/tuning)
     study_name = study_name or f"power_{study_key}_per_step"
     results_path = Path("results/tuning") / study_name
     results_path.mkdir(parents=True, exist_ok=True)
