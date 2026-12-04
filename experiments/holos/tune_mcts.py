@@ -1,4 +1,6 @@
-"""Tunes MCTS hyperparameters, including lambda, on the Holos test profile with a multi-objective Optuna study: minimize the env steps it takes to find the first failure and maximize that failure's path loglikelihood.
+"""Tunes MCTS hyperparameters, including lambda, on the Holos test profile with a multi-objective Optuna study: minimize the env steps it takes to find the first failure and maximize that failure's path loglikelihood per step.
+
+The loglikelihood per step is the path loglikelihood divided by the failure's depth, log p(tau) / d = (1/d) sum_t log p(x_t). For Gaussian noise it is -log(sigma sqrt(2 pi)) - mean(z_t^2) / 2, so it measures how large the pushes were on average. The raw path loglikelihood would also reward failing later, since every step adds -log(sigma sqrt(2 pi)) > 0 when sigma is small.
 
 Every seed gets the same env step budget, so a seed that finds no failure costs the same for every set of hyperparameters. Trials that miss a failure on any seed are infeasible, so the Pareto front only holds hyperparameters that always find one. main() saves candidates from the front for the final evaluation next to naive sampling.
 
@@ -18,7 +20,7 @@ import pandas as pd
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend
 from veery.fuzzing import DisturbanceDistribution
-from veery.mcts import path_logp, rank_failures, run_MCTS
+from veery.mcts import extract_path, path_logp, rank_failures, run_MCTS
 from veery.naive import direct_falsify
 import disturbances
 import env
@@ -86,8 +88,8 @@ BRANCHING = {
 }
 # lambdas the warm starts are enqueued at: tie-breaker, moderate, and strong
 WARM_START_LAMBDAS = (1e-5, 1e-3, 1e-2)
-# a trial's loglikelihood objective when no seed found a failure (it's infeasible anyway)
-NO_FAILURE_LOGP = -1e4
+# a trial's loglikelihood per step objective when no seed found a failure (it's infeasible anyway)
+NO_FAILURE_LOGP_PER_STEP = -1e4
 NAIVE = "naive"
 
 
@@ -150,7 +152,7 @@ def steps_to_first_failure(
         run_info (dict): Extra run information recorded in config.json
 
     Returns:
-        tuple: (steps to the first failure, True if a failure was found, its path loglikelihood or None, the run's cost.json as a dict)
+        tuple: (steps to the first failure, True if a failure was found, failure_summary of it or None, the run's cost.json as a dict)
     """
     dist = study_disturbance_dist(study)
     tree = run_MCTS(
@@ -175,8 +177,9 @@ def steps_to_first_failure(
         cost = json.load(f)
     if cost["first_failure_steps"] is not None:
         # the search stops right after the first failure, so the tree holds exactly one
-        logp = float(path_logp(rank_failures(tree, dist)[0], dist))
-        return cost["first_failure_steps"], True, logp, cost
+        node = rank_failures(tree, dist)[0]
+        failure = failure_summary(path_logp(node, dist), len(extract_path(node)))
+        return cost["first_failure_steps"], True, failure, cost
     # censored: we only know the first failure takes more than the budget, so penalize the miss
     return study["max_env_steps"] * no_fail_penalty, False, None, cost
 
@@ -191,7 +194,7 @@ def naive_steps_to_first_failure(seed, model, study, no_fail_penalty):
         no_fail_penalty (float): A run that finds no failure costs max_env_steps * no_fail_penalty
 
     Returns:
-        tuple: (steps to the first failure, True if a failure was found, its path loglikelihood or None, the run's cost as a dict)
+        tuple: (steps to the first failure, True if a failure was found, failure_summary of it or None, the run's cost as a dict)
     """
     out = direct_falsify(
         environment=study_env(study),
@@ -207,13 +210,27 @@ def naive_steps_to_first_failure(seed, model, study, no_fail_penalty):
     )
     cost = out["cost"]
     if cost["first_failure_steps"] is not None:
-        # sampling stops at the first failing rollout, so it's the last one
-        return cost["first_failure_steps"], True, float(out["loglikelihoods"][-1]), cost
+        # sampling stops at the first failing rollout, so it's the last one. Its loglikelihood counts the steps up to the failing one
+        failure = failure_summary(out["loglikelihoods"][-1], len(out["disturbances"][-1]))
+        return cost["first_failure_steps"], True, failure, cost
     return study["max_env_steps"] * no_fail_penalty, False, None, cost
 
 
+def failure_summary(logp, depth):
+    """Path loglikelihood of a failure, its depth (steps from the root to the failing step), and the loglikelihood per step.
+
+    Args:
+        logp (float): Path loglikelihood, summed over the steps up to and including the failing one
+        depth (int): Number of steps on the path
+
+    Returns:
+        dict: "logp", "depth", and "logp_per_step" (logp / depth)
+    """
+    return {"logp": float(logp), "depth": int(depth), "logp_per_step": float(logp) / depth}
+
+
 def objective(trial, model, results_path, study, seeds, no_fail_penalty):
-    """Mean env steps to the first failure and mean path loglikelihood of that failure over seeds, for one set of hyperparameters.
+    """Mean env steps to the first failure and mean loglikelihood per step of that failure over seeds, for one set of hyperparameters.
 
     Args:
         trial (optuna.Trial): Trial that suggests the hyperparameters
@@ -224,7 +241,7 @@ def objective(trial, model, results_path, study, seeds, no_fail_penalty):
         no_fail_penalty (float): A seed that finds no failure costs max_env_steps * no_fail_penalty
 
     Returns:
-        tuple: (mean env steps to the first failure, mean path loglikelihood over the seeds that found one)
+        tuple: (mean env steps to the first failure, mean loglikelihood per step over the seeds that found one)
     """
     hyperparams = {
         # Q is on the robustness scale (~0.01), so c can be small
@@ -237,9 +254,9 @@ def objective(trial, model, results_path, study, seeds, no_fail_penalty):
         **FIXED,
     }
 
-    steps, logps, depths, root_children = [], [], [], []
+    steps, failures, depths, root_children = [], [], [], []
     for seed in seeds:
-        s, found, logp, cost = steps_to_first_failure(
+        s, found, failure, cost = steps_to_first_failure(
             hyperparams,
             seed,
             model,
@@ -250,20 +267,24 @@ def objective(trial, model, results_path, study, seeds, no_fail_penalty):
         )
         steps.append(s)
         if found:
-            logps.append(logp)
+            failures.append(failure)
         depths.append(cost["max_depth"])
         root_children.append(cost["root_children"])
 
-    n_missed = len(seeds) - len(logps)
+    n_missed = len(seeds) - len(failures)
+    per_step = [f["logp_per_step"] for f in failures]
     trial.set_user_attr("steps_per_seed", steps)
-    trial.set_user_attr("logp_per_found_seed", logps)
-    trial.set_user_attr("frac_found", len(logps) / len(seeds))
+    trial.set_user_attr("frac_found", len(failures) / len(seeds))
+    # per found seed, in seed order
+    trial.set_user_attr("logp_per_step_per_found_seed", per_step)
+    trial.set_user_attr("logp_per_found_seed", [f["logp"] for f in failures])
+    trial.set_user_attr("failure_depth_per_found_seed", [f["depth"] for f in failures])
     # tree shape shows whether the search branches or just walks one path
     trial.set_user_attr("max_depth_per_seed", depths)
     trial.set_user_attr("root_children_per_seed", root_children)
     # feasible (<= 0) only if every seed found a failure. TPESampler ranks feasible trials above infeasible ones
     trial.set_constraint("seeds_missed", float(n_missed))
-    return float(np.mean(steps)), float(np.mean(logps)) if logps else NO_FAILURE_LOGP
+    return float(np.mean(steps)), float(np.mean(per_step)) if per_step else NO_FAILURE_LOGP_PER_STEP
 
 
 def load_study(study_name, results_path, sampler_seed=0):
@@ -332,7 +353,7 @@ def pareto_front(trials):
 def pareto_candidates(study, n_spread=2):
     """Picks candidates from the feasible Pareto front: the fastest, the most likely, the knee, and n_spread more points spread along it.
 
-    The knee is the point closest to the utopia point (fewest steps, highest loglikelihood) after scaling both objectives to [0, 1] over the front.
+    The knee is the point closest to the utopia point (fewest steps, highest loglikelihood per step) after scaling both objectives to [0, 1] over the front.
 
     Args:
         study (optuna.Study): Finished study
@@ -350,13 +371,13 @@ def pareto_candidates(study, n_spread=2):
         feasible = done
     front = pareto_front(feasible)
     steps = np.array([t.values[0] for t in front])
-    logps = np.array([t.values[1] for t in front])
+    per_step = np.array([t.values[1] for t in front])
 
     def scale(v):
         span = v.max() - v.min()
         return np.zeros_like(v) if span == 0 else (v - v.min()) / span
 
-    knee = int(np.argmin(np.hypot(scale(steps), 1 - scale(logps))))
+    knee = int(np.argmin(np.hypot(scale(steps), 1 - scale(per_step))))
     picks = {"fastest": 0, "most_likely": len(front) - 1, "knee": knee}
     for i, q in enumerate(np.linspace(0, len(front) - 1, n_spread + 2)[1:-1]):
         picks[f"spread_{i + 1}"] = int(round(q))
@@ -415,7 +436,7 @@ def main(
         workers (int, optional): Worker processes. Defaults to 4.
         seeds (tuple, optional): Seeds each trial runs MCTS with. Defaults to (0, 1, 2, 3, 4).
         no_fail_penalty (float, optional): A seed that finds no failure costs max_env_steps * no_fail_penalty. Defaults to 2.
-        study_name (str, optional): Name of the study and its results folder. Defaults to None, which uses "power_<study_key>".
+        study_name (str, optional): Name of the study and its results folder. Defaults to None, which uses "power_<study_key>_per_step".
         max_env_steps (int, optional): Overrides the study's env step budget, e.g. for a quick test. Defaults to None.
 
     Returns:
@@ -424,7 +445,8 @@ def main(
     study = dict(STUDIES[study_key])
     if max_env_steps is not None:
         study["max_env_steps"] = max_env_steps
-    study_name = study_name or f"power_{study_key}"
+    # "per_step" keeps these apart from the earlier power_<study_key> studies, whose second objective was the raw path loglikelihood
+    study_name = study_name or f"power_{study_key}_per_step"
     results_path = Path("results/tuning") / study_name
     results_path.mkdir(parents=True, exist_ok=True)
 
@@ -446,7 +468,9 @@ def main(
             {
                 "trial": t.number,
                 "mean_steps_to_first_failure": t.values[0],
-                "mean_first_failure_logp": t.values[1],
+                "mean_first_failure_logp_per_step": t.values[1],
+                "mean_first_failure_logp": np.mean(t.user_attrs["logp_per_found_seed"]),
+                "mean_first_failure_depth": np.mean(t.user_attrs["failure_depth_per_found_seed"]),
                 "frac_found": t.user_attrs["frac_found"],
                 **t.params,
             }
@@ -459,8 +483,19 @@ def main(
     model = load_trained_model(MODEL_NAME)
     naive = []
     for seed in seeds:
-        s, found, logp, cost = naive_steps_to_first_failure(seed, model, study, no_fail_penalty)
-        naive.append({"seed": seed, "steps_to_first_failure": s, "found": found, "first_failure_logp": logp, **cost})
+        s, found, failure, cost = naive_steps_to_first_failure(seed, model, study, no_fail_penalty)
+        failure = failure or {"logp": None, "depth": None, "logp_per_step": None}
+        naive.append(
+            {
+                "seed": seed,
+                "steps_to_first_failure": s,
+                "found": found,
+                "first_failure_logp_per_step": failure["logp_per_step"],
+                "first_failure_logp": failure["logp"],
+                "first_failure_depth": failure["depth"],
+                **cost,
+            }
+        )
     naive = pd.DataFrame(naive)
     naive.to_csv(results_path / "naive_reference.csv", index=False)
 
@@ -483,7 +518,11 @@ def main(
             indent=4,
         )
     print(pareto.to_string(index=False))
-    print(naive[["seed", "steps_to_first_failure", "found", "first_failure_logp"]].to_string(index=False))
+    print(
+        naive[
+            ["seed", "steps_to_first_failure", "found", "first_failure_logp_per_step", "first_failure_logp", "first_failure_depth"]
+        ].to_string(index=False)
+    )
     return optuna_study
 
 
