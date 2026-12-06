@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from veery.naive import direct_falsify
+from veery.viz import use_paper_style
 import env
 import profiles
 from helpers import load_trained_model
@@ -24,6 +25,8 @@ from tune_mcts import (
     make_disturbance_dist,
     study_disturbance_dist,
 )
+
+use_paper_style()
 
 # no rollout deviates by 100%, so no rollout stops early
 UNREACHABLE_THRESHOLD = 1.0
@@ -104,7 +107,7 @@ def plot_survival(table, results_path, target=(1e-3, 1e-2)):
         found["threshold"].min(),
         np.sqrt(target[0] * target[1]),
         "target",
-        color="#52514e",
+        color="black",
         va="center",
     )
     ax.plot(found["threshold"], found["p_fail"], color="#2a78d6", linewidth=2)

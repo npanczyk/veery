@@ -62,13 +62,14 @@ def load_methods(study_key):
     return {NAIVE: None, **{name: candidates[name] for name in EVAL_CANDIDATES[study_key]}}
 
 
-def naive_failures(study_key, seed, max_env_steps):
+def naive_failures(study_key, seed, max_env_steps, stop_at_first_failure=False):
     """Every failure naive sampling finds on one seed within the env step budget.
 
     Args:
         study_key (str): Key of tune_mcts.STUDIES
         seed (int): Seed for direct_falsify
         max_env_steps (int): Env step budget
+        stop_at_first_failure (bool, optional): True to stop at the first failure, e.g. to time it. Defaults to False.
 
     Returns:
         tuple: (pd.DataFrame with seed, steps (env steps used by the end of the failing rollout), logp, depth, and logp_per_step for each failure, dict of the run's cost)
@@ -83,6 +84,7 @@ def naive_failures(study_key, seed, max_env_steps):
         threshold=study["threshold"],
         percent=True,
         seed=seed,
+        stop_at_first_failure=stop_at_first_failure,
         max_env_steps=max_env_steps,
     )
     rows = [
@@ -94,7 +96,7 @@ def naive_failures(study_key, seed, max_env_steps):
         for i in np.flatnonzero(~out["passed"])
     ]
     cost = out["cost"]
-    run = {k: cost[k] for k in ["env_steps", "rollouts", "wall_time_s", "first_failure_steps"]}
+    run = {k: cost[k] for k in ["env_steps", "rollouts", "wall_time_s", "first_failure_steps", "first_failure_time_s"]}
     return pd.DataFrame(rows, columns=FAILURE_COLS), run
 
 
@@ -140,11 +142,11 @@ def mcts_failures(study_key, hyperparams, seed, max_env_steps, run_path):
     ]
     with open(run_path / "cost.json") as f:
         cost = json.load(f)
-    keys = ["env_steps", "rollouts", "wall_time_s", "first_failure_steps", "iterations_run", "tree_size", "max_depth", "root_children"]
+    keys = ["env_steps", "rollouts", "wall_time_s", "first_failure_steps", "first_failure_time_s", "iterations_run", "tree_size", "max_depth", "root_children"]
     return pd.DataFrame(rows, columns=FAILURE_COLS), {k: cost[k] for k in keys}
 
 
-def run_job(study_key, method, hyperparams, seed, max_env_steps, out_root):
+def run_job(study_key, method, hyperparams, seed, max_env_steps, out_root, stop_at_first_failure=False):
     """Runs one method on one seed and saves failures.csv and run.json to <out_root>/<study_key>/<method>/seed_<seed>, unless a finished run with the same budget is already there.
 
     Args:
@@ -154,6 +156,7 @@ def run_job(study_key, method, hyperparams, seed, max_env_steps, out_root):
         seed (int): Seed
         max_env_steps (int): Env step budget
         out_root (Path): Root folder of the results
+        stop_at_first_failure (bool, optional): True to stop naive sampling at its first failure. Defaults to False.
 
     Returns:
         tuple: (study_key, method, seed, True if the job ran, False if it was skipped)
@@ -170,7 +173,7 @@ def run_job(study_key, method, hyperparams, seed, max_env_steps, out_root):
                 return study_key, method, seed, False
     run_path.mkdir(parents=True, exist_ok=True)
     if hyperparams is None:
-        failures, run = naive_failures(study_key, seed, max_env_steps)
+        failures, run = naive_failures(study_key, seed, max_env_steps, stop_at_first_failure)
     else:
         failures, run = mcts_failures(study_key, hyperparams, seed, max_env_steps, run_path)
     failures.to_csv(run_path / "failures.csv", index=False)
@@ -312,6 +315,8 @@ def main(
     n_budgets=30,
     max_env_steps=None,
     out_root="results/likelihood_by_budget",
+    naive_only=False,
+    stop_at_first_failure=False,
 ):
     """Runs naive sampling and each study's EVAL_CANDIDATES over the full budget on every seed in parallel, then aggregates the results as described in the module docstring.
 
@@ -322,6 +327,8 @@ def main(
         n_budgets (int, optional): Budgets evaluated, log spaced from 1000 env steps up to the full budget. Defaults to 30.
         max_env_steps (int, optional): Overrides each study's env step budget, e.g. for a quick test. Defaults to None.
         out_root (str, optional): Root folder of the results. Defaults to "results/likelihood_by_budget".
+        naive_only (bool, optional): True to run only naive sampling. Defaults to False.
+        stop_at_first_failure (bool, optional): True to stop naive sampling at its first failure, to time it. Use a separate out_root, since the runs keep only the first failure. Defaults to False.
 
     Returns:
         dict: study key to its summary.csv
@@ -332,8 +339,10 @@ def main(
         for key in study_keys
     }
     methods = {key: load_methods(key) for key in study_keys}
+    if naive_only:
+        methods = {key: {NAIVE: None} for key in study_keys}
     jobs = [
-        (key, method, hyperparams, seed, budgets[key], out_root)
+        (key, method, hyperparams, seed, budgets[key], out_root, stop_at_first_failure)
         for key in study_keys
         for method, hyperparams in methods[key].items()
         for seed in seeds
