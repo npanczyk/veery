@@ -1,4 +1,4 @@
-# Reproducing the likelihood-by-budget study
+# Reproducing the likelihood-by-budget study (M&C 2027 Results)
 
 This study compares naive sampling (direct falsification) with tuned MCTS on the Holos-Quad microreactor. Each method searches for the full env step budget on 20 held-out seeds (100–119). For every budget B up to that limit, the study records the best failure log-likelihood per step found within B env steps.
 
@@ -73,7 +73,7 @@ This runs 7 methods on 20 seeds each, for 140 single-threaded jobs:
 
 Each job took 200–240 s in our run, and at most about 410 s. Expect about 8 CPU-hours in total, or about 40 minutes with the default 16 workers. If your machine has fewer cores, lower `workers` in the defaults of `main()` in `likelihood_by_budget.py`.
 
-Each job is saved as soon as it finishes. If the run is interrupted, rerun the same command: it skips completed jobs.
+Each job is saved as soon as it finishes. If the run is interrupted, you can rerun the same command and it will skip completed jobs.
 
 Results go to `results/likelihood_by_budget/<study>/`:
 
@@ -96,8 +96,6 @@ python plot_likelihood_by_budget.py
 This writes `tradeoff.png`, `by_budget.png`, `failure_modes.png`, `trajectories.png`, `trees_drift.png`, and `trees_white.png` to `results/likelihood_by_budget/figures/`.
 
 The study saves no trajectories or trees. To draw them, the plotting script reruns the relevant seeds up to the step where each plotted failure was found, so the first run takes several minutes. The rebuilt data is cached in `<study>/trajectories/` and `<study>/trees/`, which makes later runs fast. If you rerun the study with different settings, delete those folders first.
-
-The figures use Times New Roman if it is installed and fall back to DejaVu Serif otherwise.
 
 ## 5. Compare with our results
 
