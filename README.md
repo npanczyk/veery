@@ -2,7 +2,7 @@
 
 veery is a Python library for **falsifying controllers**, especially reinforcement-learning (RL) controllers. Given a controlled system and a specification, it searches for disturbance sequences (sensor noise, actuator noise, and environment perturbations) that cause a system violate its specifications by some threshold value.
 
-In addition to naive sampling, veery provides a targeted search for more likely failures using Monte Carlo Tree Search (MCTS).
+In addition to naive sampling, veery provides a targeted search for failures caused by more likely disturbances using Monte Carlo Tree Search (MCTS).
 
 The main case study is an RL controller for the Holos-Quad microreactor (based on the model from [Tunkle et al., 2025](https://doi.org/10.1016/j.ecmx.2025.101090)). We include a simpler inverted pendulum example for demonstration purposes. The falsification framework defined in this repo is based on that defined in *Algorithms for Validation* by [Kochenderfer et al.](https://algorithmsbook.com/validation/).
 
@@ -48,7 +48,7 @@ veery is problem-agnostic. To use it, you supply an **environment**, a **model**
 | `reset()` | Reset to the initial condition |
 | `step(action, disturbance)` | Advance one step under an explicit `Disturbance`; returns a gym-style `(obs, reward, terminated, truncated, info)` |
 | `get_snapshot()` / `set_snapshot(snap)` | Save/restore full state. The snapshot dict must include `"time"`, `"runtime"`, and `"observation"` |
-| `rollout_from_snapshot(model, snap, disturbance_distribution)` | Roll out to the end of the episode from `snap`; returns `(actual, desired)` lists |
+| `rollout_from_snapshot(model, snap, disturbance_distribution, horizon=None)` | Roll out from `snap` for at most `horizon` steps (to the end of the episode if `None`); returns `(actual, desired)` lists |
 | `state_robustness(threshold, percent=True)` | Robustness margin at the current step |
 
 `percent=True` treats `threshold` as a fractional deviation from the profile. Use `percent=False` (a flat deviation) when the profile can be 0. Pass the same value to `run_MCTS`, `check_spec`, and `plot_tree`.
@@ -84,22 +84,44 @@ class Do(ComponentDistribution):
 
 `gaussian(0)` returns a `ZeroDist`, so a zero-sigma component samples zeros and has a "dummy" log-likelihood value of 0. To check a distribution, you can call `D.plot_samples(D.Do, "p")`. If a disturbance depends on state or action, you can override `sample()` in your subclass to accept those conditional values.
 
+## Naive sampling
+
+`direct_falsify(environment, model, disturbance_dist, m, threshold, percent=True, get_history=None, seed=None, stop_at_first_failure=False, max_env_steps=None)` (in `veery.naive`)
+
+Runs up to `m` rollouts with disturbances drawn from the nominal distribution and checks each one against the specification. A rollout ends at its first failing step. Sampling stops early once `max_env_steps` env steps have been used, or at the first failure when `stop_at_first_failure=True`. Pass a `seed` to make the rollouts reproducible.
+
+It returns a dict with one entry per rollout run:
+- `passed`, `robustness`, `loglikelihoods`, `disturbances`, `cumulative_steps`: per-rollout results
+- `histories`: the output of `get_history(env)` after each rollout, or `None`
+- `p_fail`, `std_err`: the estimated probability of failure and its standard error
+- `cost`: env steps, rollouts, wall time, and the steps and time to the first failure
+
 ## Running MCTS
 
-`run_MCTS(environment, model, disturbance_dist, results_path, threshold, iterations=100, hyperparams=None, percent=True)`
+`run_MCTS(environment, model, disturbance_dist, results_path, threshold, iterations=100, hyperparams=None, percent=True, seed=None, stop_at_first_failure=False, max_env_steps=None, save_tree=True, save_failure_files=True)`
+
+The search runs for `iterations` iterations. It ends early if the tree is exhausted, if `max_env_steps` is reached, or at the first failure when `stop_at_first_failure=True`. A `seed` makes the tree reproducible.
+
+`hyperparams` takes any subset of the keys below. Keys you leave out use the defaults, which are also available as `veery.mcts.DEFAULT_HYPERPARAMS`. An unknown key raises a `ValueError`.
 
 | Hyperparameter | Meaning | Default |
 |---|---|---|
 | `c` | Exploration constant (lower confidence bound) | 0.5 |
-| `k`, `alpha` | Progressive widening: a node expands while `children ≤ k·N^alpha` | 1, 0.25 |
-| `lambda` | Weight on disturbance log-likelihood in the node score | 0.01 |
+| `k`, `alpha` | Progressive widening: a node gets a new child while `children ≤ k·N^alpha` | 1, 0.25 |
+| `max_children` | Maximum children per node | 3 |
+| `lambda` | Weight on the disturbance log-likelihood in the node score | 0.01 |
+| `n_rollouts` | Rollouts used to score each new node | 3 |
+| `horizon` | Maximum steps per scoring rollout (`None` runs to the end of the episode) | 20 |
+| `aggregate` | How the rollouts' robustness is combined into Q: `"mean"` or `"min"` | `"mean"` |
 
-The node score is the mean rollout robustness (rho) minus λ·log-likelihood of the path disturbances. This MCTS minimizes the scoring function, therefore searching for trajectories that are both close to failure and likely.
+Each new node's score is Q minus λ·log-likelihood of its disturbance. Q combines the robustness (ρ) of `n_rollouts` rollouts of up to `horizon` steps from that node. The search minimizes the score, so it looks for trajectories that are both close to failure and likely. `"mean"` is less noisy than `"min"` when `n_rollouts > 1`.
 
 **Outputs** written to `results_path`:
-- `tree.pkl`: the full search tree (list of `Node`s)
-- `failures.csv`: failures ranked by mean log-likelihood along the path
-- `failure_sequences.pkl`: the disturbance and action sequence (trajectories) for each failure
+- `config.json`: the run's settings, including every hyperparameter used
+- `cost.json`: env steps, rollouts, wall time, iterations run, tree size, and the steps and time to the first failure
+- `tree.pkl`: the full search tree (list of `Node`s), unless `save_tree=False`
+- `failures.csv`: failures ranked by the path log-likelihood of their disturbances, unless `save_failure_files=False`
+- `failure_sequences.pkl`: the disturbance and action sequence for each failure, unless `save_failure_files=False`
 
 **Plotting** (`veery.viz`): `plot_tree`, `plot_tree_structure`, `plot_rollouts`, `plot_overlapping_rollouts`, `plot_robustness`.
 
@@ -115,6 +137,7 @@ Experiments should be run from inside their own folder to properly manage import
 ```
 src/veery/
   fuzzing.py      # disturbance classes
+  naive.py        # direct falsification (naive sampling)
   mcts.py         # MCTS, failure ranking and saving
   accessories.py  # check_spec (ψ), robustness (ρ)
   viz.py          # plotting

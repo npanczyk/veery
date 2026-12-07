@@ -271,6 +271,7 @@ def test_score_min_over_rollouts(mcts_alg, monkeypatch):
             [1],
         ),
     )
+    mcts_alg.aggregate = "min"
     snap = mcts_alg.environment.get_snapshot()
     score = mcts_alg.score(snap, Disturbance(0, 0, 0), step_rho=1)
     # the worst rollout (rho = 2 - 1.5) beats the node's step (rho = 1), and the mean would be 1
@@ -615,7 +616,46 @@ def test_run_mcts_config_records_defaults(
         config = json.load(f)
     assert config["hyperparams"]["horizon"] == 20
     assert config["hyperparams"]["n_rollouts"] == 3
-    assert config["hyperparams"]["aggregate"] == "min"
+    assert config["hyperparams"] == DEFAULT_HYPERPARAMS
+
+
+def test_run_mcts_partial_hyperparams(
+    bakery, dummy_model, dummy_disturbance_dist, tmp_path
+):
+    import json
+
+    run_MCTS(
+        environment=bakery,
+        model=dummy_model,
+        disturbance_dist=dummy_disturbance_dist,
+        results_path=tmp_path,
+        threshold=0.5,
+        iterations=5,
+        hyperparams={"lambda": 0.1},
+        percent=False,
+        save_tree=False,
+    )
+    with open(tmp_path / "config.json") as f:
+        config = json.load(f)
+    # the given key overrides its default, and every other key keeps its default
+    assert config["hyperparams"] == {**DEFAULT_HYPERPARAMS, "lambda": 0.1}
+
+
+def test_run_mcts_unknown_hyperparam(
+    bakery, dummy_model, dummy_disturbance_dist, tmp_path
+):
+    with pytest.raises(ValueError, match="lam"):
+        run_MCTS(
+            environment=bakery,
+            model=dummy_model,
+            disturbance_dist=dummy_disturbance_dist,
+            results_path=tmp_path,
+            threshold=0.5,
+            iterations=5,
+            hyperparams={"lam": 0.1},
+            percent=False,
+            save_tree=False,
+        )
 
 
 def test_run_mcts_no_failure_files(

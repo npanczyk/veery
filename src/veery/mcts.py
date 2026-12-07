@@ -14,6 +14,19 @@ from veery.viz import plot_tree, plot_tree_structure
 from tqdm import tqdm
 from pathlib import Path
 
+# hyperparameters run_MCTS uses for any key left out of its hyperparams dict.
+# aggregate "mean" cuts the noise in sibling comparisons by ~sqrt(n_rollouts) compared to "min"
+DEFAULT_HYPERPARAMS = {
+    "c": 0.5,  # exploration constant
+    "k": 1,  # progressive widening constant
+    "alpha": 0.25,  # progressive widening exponent
+    "lambda": 0.01,  # weight on the path log-likelihood in the node score
+    "max_children": 3,  # maximum children per node
+    "n_rollouts": 3,  # rollouts per node score
+    "horizon": 20,  # max steps per scoring rollout (None runs to the end of the episode)
+    "aggregate": "mean",  # how the rollouts' robustness is combined into Q ("min" or "mean")
+}
+
 
 def lcb(node, c):
     """Calculates the lower confidence bounds for all of a node's children and returns the node with the minimum LCB.
@@ -96,7 +109,7 @@ class MCTS:
         percent=True,
         n_rollouts=3,
         horizon=20,
-        aggregate="min",
+        aggregate="mean",
     ):
         self.c = c  # exploration constant
         self.k = k  # progressive widening constant
@@ -519,7 +532,7 @@ def run_MCTS(
         results_path (str): Folder where tree.pkl, failures.csv, failure_sequences.pkl, and cost.json are saved
         threshold (float): Specification threshold, as a deviation from the profile
         iterations (int, optional): Number of MCTS iterations (k_max). Defaults to 100.
-        hyperparams (dict, optional): MCTS hyperparameters with keys "c", "k", "alpha", "lambda", "max_children", and optionally "n_rollouts" (rollouts per node score, defaults to 3) and "horizon" (max steps per scoring rollout, defaults to 20; None runs to the end of the episode), and "aggregate" ("min" or "mean" of the rollouts' robustness for Q, defaults to "min"). Defaults to None, which uses c=0.5, k=1, alpha=0.25, lambda=0.01, max_children=3.
+        hyperparams (dict, optional): Any subset of the MCTS hyperparameters "c", "k", "alpha", "lambda", "max_children", "n_rollouts", "horizon", and "aggregate"; keys left out take their value from DEFAULT_HYPERPARAMS. Defaults to None, which uses DEFAULT_HYPERPARAMS.
         percent (bool, optional): True if threshold is a fractional deviation from the profile, False if it is a flat deviation. Defaults to True.
         seed (int, optional): Seeds the disturbance distribution and the environment reset (environment.reset(seed=seed)), so the same seed gives the same tree. Defaults to None, which leaves both unseeded.
         model_name (str, optional): Name of the model recorded in config.json. Defaults to None, which uses the model's class name.
@@ -535,15 +548,13 @@ def run_MCTS(
     # check the path and make folders if necessary
     Path(results_path).mkdir(parents=True, exist_ok=True)
 
-    # define the algorithm
-    if hyperparams is None:
-        hyperparams = {
-            "c": 0.5,
-            "k": 1,
-            "alpha": 0.25,
-            "lambda": 0.01,
-            "max_children": 3,
-        }
+    # define the algorithm, with defaults for any hyperparameters left out
+    unknown = set(hyperparams or {}) - set(DEFAULT_HYPERPARAMS)
+    if unknown:
+        raise ValueError(
+            f"unknown hyperparameters {sorted(unknown)}, expected some of {list(DEFAULT_HYPERPARAMS)}"
+        )
+    hyperparams = {**DEFAULT_HYPERPARAMS, **(hyperparams or {})}
 
     alg = MCTS(
         c=hyperparams["c"],  # exploration constant
@@ -557,9 +568,9 @@ def run_MCTS(
         model=model,
         threshold=threshold,  # error tolerance for determining failures
         percent=percent,
-        n_rollouts=hyperparams.get("n_rollouts", 3),
-        horizon=hyperparams.get("horizon", 20),
-        aggregate=hyperparams.get("aggregate", "min"),
+        n_rollouts=hyperparams["n_rollouts"],
+        horizon=hyperparams["horizon"],
+        aggregate=hyperparams["aggregate"],
     )
 
     # save the run settings before searching, so they're there even if the run crashes
@@ -570,13 +581,8 @@ def run_MCTS(
         disturbance_dist=disturbance_dist,
         threshold=threshold,
         iterations=iterations,
-        # include the defaults used for optional keys, so the config fully describes the run
-        hyperparams={
-            **hyperparams,
-            "n_rollouts": alg.n_rollouts,
-            "horizon": alg.horizon,
-            "aggregate": alg.aggregate,
-        },
+        # every key is filled in, so the config fully describes the run
+        hyperparams=hyperparams,
         percent=percent,
         seed=seed,
         model_name=model_name,
