@@ -3,6 +3,30 @@ import numpy as np
 from veery.accessories import percent_diff, robustness
 from pathlib import Path
 
+# Times New Roman with black text and axes, for every figure in the paper
+PAPER_STYLE = {
+    "font.family": "serif",
+    "font.serif": ["Times New Roman", "Times", "DejaVu Serif"],
+    "mathtext.fontset": "stix",
+    "text.color": "black",
+    "axes.labelcolor": "black",
+    "axes.titlecolor": "black",
+    "axes.edgecolor": "black",
+    "xtick.color": "black",
+    "ytick.color": "black",
+    "xtick.labelcolor": "black",
+    "ytick.labelcolor": "black",
+    "legend.labelcolor": "black",
+}
+
+
+def use_paper_style():
+    """Applies PAPER_STYLE to every figure made after the call."""
+    plt.rcParams.update(PAPER_STYLE)
+
+
+use_paper_style()
+
 
 def plot_rollouts(histories, results, save_dir=None, ylabel="Actual Value"):
     """Plots actual (true) value vs time for a set of rollouts, colored green (pass) or red (fail).

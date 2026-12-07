@@ -4,10 +4,10 @@ Saves to results/likelihood_by_budget/figures:
     tradeoff.png: per seed, env steps to the first failure against the best loglikelihood per step found within the full budget
     by_budget.png: fraction of seeds with a failure, and the best loglikelihood per step found so far, against the env step budget
     failure_modes.png: when each seed's best failure happens, under the test power profile
-    trajectories_<study_key>.png: actual power over time of naive sampling's and MCTS's fastest failure and highest loglikelihood per step failure, one file per study
+    trajectories.png: actual power over time of naive sampling's and MCTS's fastest failure, one panel per study
     trees_<study_key>.png: the MCTS tree that found MCTS's fastest and highest loglikelihood per step failure, as it stood when it found it, one file per study
 
-likelihood_by_budget.py keeps no trajectories, so trajectories_<study_key>.png rebuilds each failure it plots by rerunning its seed up to the env step that found it and replaying its disturbances. The histories are cached in results/likelihood_by_budget/<study_key>/trajectories.
+likelihood_by_budget.py keeps no trajectories, so trajectories.png rebuilds each failure it plots by rerunning its seed up to the env step that found it and replaying its disturbances. The histories are cached in results/likelihood_by_budget/<study_key>/trajectories.
 It keeps no trees either, so trees_<study_key>.png reruns the same MCTS seeds up to the same env step. The trees are cached in results/likelihood_by_budget/<study_key>/trees, one row per node.
 
 Run from experiments/holos after likelihood_by_budget.py.
@@ -511,16 +511,16 @@ def failure_trajectories(study_key, info, data):
     return out
 
 
-def plot_trajectories(info, data, trajectories, path):
-    """Actual power over time of one study's failures from failure_trajectories, one axes per kind of failure (fastest, highest loglikelihood per step), colored by falsification type, with the test power profile dashed and the specification band shaded."""
+def plot_trajectories(studies, trajectories, path):
+    """Actual power over time of each study's fastest failure from failure_trajectories, one axes per study, colored by falsification type, with the test power profile dashed and the specification band shaded."""
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
     t = np.arange(0, testing_kwargs["episode_length"] + 1) * testing_kwargs["dt"]
     profile = testing_kwargs["profile"](t)
-    threshold = info["study"]["threshold"]
     fig, axes = plt.subplots(
-        1, len(KINDS), figsize=(5.2 * len(KINDS), 4.2), facecolor=SURFACE, sharey=True
+        1, len(studies), figsize=(5.2 * len(studies), 4.2), facecolor=SURFACE, sharey=True
     )
-    for ax, (kind, kind_label) in zip(axes, KINDS.items()):
+    for ax, (key, (info, _)) in zip(np.atleast_1d(axes), studies.items()):
+        threshold = info["study"]["threshold"]
         ax.fill_between(
             t,
             profile * (1 - threshold),
@@ -539,15 +539,14 @@ def plot_trajectories(info, data, trajectories, path):
             label="prescribed power",
         )
         for family, color in FAMILY_COLORS.items():
-            traj = trajectories[(family, kind)]
+            traj = trajectories[key][family]
             h, f = traj["history"], traj["failure"]
             name = (
-                "naive"
+                "naive sampling"
                 if family == "naive"
-                # MCTS is tuned per study, so name the study its candidate came from
-                else f"MCTS {candidate_label(f['method'])} ({info['study_key']})"
+                else f"MCTS {candidate_label(f['method'])}"
             )
-            label = f"{name}, {kind_label}\n(seed {f['seed']}, {f['steps']:,} steps, LL/step {f['logp_per_step']:.2f})"
+            label = f"{name}\n(seed {f['seed']}, {f['steps']:,} steps, LL/step {f['logp_per_step']:.2f})"
             ax.plot(h["Time"], h["Actual"], color=color, linewidth=1.8, label=label)
             ax.scatter(
                 h["Time"].iloc[-1],
@@ -560,9 +559,10 @@ def plot_trajectories(info, data, trajectories, path):
             )
         ax.set_xlim(0, t[-1])
         ax.set_xlabel("Time, [s]")
-        ax.set_ylabel("Fraction of Rated Power, []")
+        ax.set_title(STUDY_TITLES[key], loc="left", color=TEXT, fontsize=11)
         style_axes(ax)
         legend_below(ax, fontsize=11)
+    np.atleast_1d(axes)[0].set_ylabel("Fraction of Rated Power, []")
     fig.tight_layout()
     fig.savefig(path, dpi=DPI, facecolor=SURFACE, bbox_inches="tight")
     plt.close(fig)
@@ -807,11 +807,16 @@ def main(study_keys=("drift", "white")):
     plot_tradeoff(studies, figures_path / "tradeoff.png")
     plot_by_budget(studies, figures_path / "by_budget.png")
     plot_failure_modes(studies, figures_path / "failure_modes.png")
+    trajectories = {
+        key: {
+            family: traj
+            for (family, kind), traj in failure_trajectories(key, info, data).items()
+            if kind == "fastest"
+        }
+        for key, (info, data) in studies.items()
+    }
+    plot_trajectories(studies, trajectories, figures_path / "trajectories.png")
     for key, (info, data) in studies.items():
-        trajectories = failure_trajectories(key, info, data)
-        plot_trajectories(
-            info, data, trajectories, figures_path / f"trajectories_{key}.png"
-        )
         plot_trees(info, mcts_trees(key, info, data), figures_path / f"trees_{key}.png")
 
 
