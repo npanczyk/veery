@@ -1,7 +1,6 @@
 """Direct falsification (naive sampling), following Kochenderfer et al.,
 Algorithms for Validation (MIT Press, 2026), Ch. 4."""
 
-import time
 import numpy as np
 from tqdm import tqdm
 from veery.accessories import CostTracker
@@ -42,7 +41,7 @@ def direct_falsify(
             "histories" (list): output of get_history for each rollout, or None
             "p_fail" (float): estimated probability of failure
             "std_err" (float): standard error of p_fail
-            "cost" (dict): attributes of the run's CostTracker (env_steps, rollouts, wall_time_s, n_failures, first_failure_steps)
+            "cost" (dict): the run's CostTracker.as_dict() (env_steps, rollouts, wall_time_s, n_failures, first_failure_steps, first_failure_time_s)
             "cumulative_steps" (np.ndarray[int]): env_steps used by the end of each rollout
     """
     rhos = np.zeros(m)
@@ -55,7 +54,7 @@ def direct_falsify(
     if seed is not None:
         disturbance_dist.seed(seed)
 
-    t0 = time.perf_counter()
+    cost.start()
     for i in tqdm(range(m)):
         # seed only the first reset; later resets continue the environment's random stream (gym convention)
         if seed is not None and i == 0:
@@ -92,7 +91,7 @@ def direct_falsify(
             break
         if max_env_steps is not None and cost.env_steps >= max_env_steps:
             break
-    cost.wall_time_s = time.perf_counter() - t0
+    cost.stop()
 
     # drop the slots of rollouts that never ran
     n_run = cost.rollouts
@@ -111,6 +110,6 @@ def direct_falsify(
         "histories": histories,
         "p_fail": float(prob_fail),
         "std_err": float(np.sqrt(prob_fail * (1 - prob_fail) / n_run)),
-        "cost": vars(cost),
+        "cost": cost.as_dict(),
         "cumulative_steps": cumulative_steps,
     }

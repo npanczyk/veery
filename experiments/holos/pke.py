@@ -28,7 +28,6 @@ temperature (Table 3 of the report; ANL/NSE-22/4 Table 3-1), rather than back-so
 import time
 import numpy as np
 import pandas as pd
-from scipy.interpolate import interp1d
 
 
 class HolosPK:
@@ -71,6 +70,7 @@ class HolosPK:
         self.M_c = 500  # mass of coolant
         self.heat_f = 0.96  # q in paper, fraction of heat deposited in fuel
         self.T_in = 863.15  # coolant inlet temp in K (590 C, Kochunas et al. 2020 Table 3)
+        self.dT_in = 0.0  # disturbance offset on the inlet temp in K, set by the env each step (0 at steady state)
         self.K_fm = 1.17e6  # W/K heat transfer coefficient fuel to moderator
         self.K_mc = 2.16e5  # W/K heat transfer coefficient moderator to coolant
         self.M_dot = 17.5  # kg/s, mass flow rate
@@ -153,7 +153,9 @@ class HolosPK:
         return rho
 
     def drum_forcing(self, drum_angles, new_drum_angles, time=1):
-        """Creates a list of interpolator functions for drum angles over a time step determined by time.
+        """Describes the drums moving linearly from drum_angles to new_drum_angles over a time step determined by time.
+
+        Plain arithmetic instead of scipy's interp1d: reactor_dae evaluates the angles ~150 times per step, and interp1d's input checks were most of a rollout's run time.
 
         Args:
             drum_angles (list): list of current drum angles, in degrees
@@ -161,29 +163,27 @@ class HolosPK:
             time (int, optional): duration of a single control step in seconds. Defaults to 1 second.
 
         Returns:
-            list: a list of interpolator functions (functions of time)
+            tuple: starting drum angles in degrees and drum rates in deg/s, so the angles at time t are start_angles + rates * t
         """
-        drum_forcers = []
-        for drum_angle, new_angle in zip(drum_angles, new_drum_angles):
-            drum_forcers.append(interp1d([0, time], [drum_angle, new_angle]))
+        start_angles = np.asarray(drum_angles, dtype=float)
+        rates = (np.asarray(new_drum_angles, dtype=float) - start_angles) / time
+        return start_angles, rates
 
-        assert len(drum_forcers) == len(drum_angles)  # sanity check
-        return drum_forcers
-
-    def reactor_dae(self, t, state, *drum_forcers):
+    def reactor_dae(self, t, state, start_angles, rates):
         """Calculates derivatives for reactor state update.
 
         Args:
-            t (float): time
+            t (float): time since the start of the step, in seconds
             state (tuple): current (at time t) state vector for the reactor
-            drum_forcers (list): list of drum forcer interpolated functions (in order)
+            start_angles (np.ndarray): drum angles at the start of the step in degrees (in order), from drum_forcing
+            rates (np.ndarray): drum rates over the step in deg/s (in order), from drum_forcing
 
         Returns:
             list: state derivatives
         """
         n_r, c1, c2, c3, c4, c5, c6, Tf, Tm, Tc, xe, i = state
-        # get the updated drum angles after action is taken using interpolated functions
-        drum_angles = np.array([f(t) for f in drum_forcers])
+        # drum angles at time t, moving linearly over the step
+        drum_angles = start_angles + rates * t
         rho = self.calc_reactivity(state, drum_angles)
         precursor_concentrations = np.array([c1, c2, c3, c4, c5, c6])
 
@@ -213,7 +213,8 @@ class HolosPK:
 
         # get d(coolant temp)
         d_Tc = (
-            self.K_mc * (Tm - Tc) - 2 * self.M_dot * self.cp_c * (Tc - self.T_in)
+            self.K_mc * (Tm - Tc)
+            - 2 * self.M_dot * self.cp_c * (Tc - (self.T_in + self.dT_in))
         ) / (self.M_c * self.cp_c)
 
         # Xenon and Iodine dynamics

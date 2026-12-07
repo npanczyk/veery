@@ -5,6 +5,9 @@ from scipy.stats import norm
 import numpy as np
 import matplotlib.pyplot as plt
 from pathlib import Path
+from veery.viz import use_paper_style
+
+use_paper_style()
 
 
 class ZeroDist:

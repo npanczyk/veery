@@ -22,23 +22,28 @@ import numpy as np
 import pandas as pd
 from veery.mcts import MCTS
 from veery.naive import direct_falsify
+from veery.viz import use_paper_style
 import env
 import profiles
 from helpers import load_trained_model
 from tune_mcts import (
     FIXED,
     MODEL_NAME,
+    OBS_DRIFT,
     PROFILE,
     SIGMA_DTHETA,
     THRESHOLD,
+    TIE_BREAK_LAMBDA,
     make_disturbance_dist,
 )
+
+use_paper_style()
 
 RESULTS_PATH = Path("results/signal_check")
 SCORE = "rollouts only"
 # score differences below this come only from the lambda tie-breaker (1e-6 * loglikelihood differences of ~2), so they count as ties
 TIE_TOLERANCE = 1e-5
-INK = "#0b0b0b"
+INK = "black"
 MUTED_INK = "#52514e"
 # the run main() saves by default: the tuning setup (FIXED) with actuator noise and no state noise.
 # Runs on the pke.py model before the fuel heat balance fix are archived in results/pre_pkefix/signal_check
@@ -174,8 +179,8 @@ def style_axis(ax):
     for side in ["top", "right"]:
         ax.spines[side].set_visible(False)
     for side in ["left", "bottom"]:
-        ax.spines[side].set_color(MUTED_INK)
-    ax.tick_params(colors=MUTED_INK, labelcolor=INK)
+        ax.spines[side].set_color(INK)
+    ax.tick_params(colors=INK, labelcolor=INK)
 
 
 def plot_signal_by_depth(df, colors, results_path):
@@ -233,7 +238,7 @@ def plot_signal_by_depth(df, colors, results_path):
         ax.set_ylabel(ylabel, color=INK)
     axes[3].axhline(0.5, color=MUTED_INK, linestyle="--", linewidth=1)
     axes[3].annotate(
-        "coin flip", (0, 0.5), xytext=(2, 4), textcoords="offset points", color=MUTED_INK, fontsize=9
+        "coin flip", (0, 0.5), xytext=(2, 4), textcoords="offset points", color=INK, fontsize=9
     )
     axes[4].set_ylim(-0.05, 1.05)
     # direct labels at the line ends of the tie panel, in ink, spread apart so they don't collide
@@ -394,6 +399,7 @@ def main(
     state_sigmas=None,
     results_path=BASE_PATH,
     plot=True,
+    obs_drift=OBS_DRIFT,
 ):
     """Runs the signal check at one actuator noise level, with and without common random numbers, saves the results to results_path, and redraws the comparison figures.
 
@@ -410,6 +416,7 @@ def main(
         state_sigmas (dict, optional): State noise per step keyed by disturbances.Ds names, e.g. {"Tc": 2}. Defaults to None, meaning no state noise.
         results_path (Path, optional): Folder for signal_check.csv and sibling_scores.npz. Defaults to BASE_PATH (results/signal_check/base).
         plot (bool, optional): True to draw this run's figures in results_path afterwards. Defaults to True.
+        obs_drift (bool, optional): True to make the power observation noise a drifting sensor bias (HolosMulti obs_drift). Defaults to OBS_DRIFT.
 
     Returns:
         pd.DataFrame: one row per common random numbers setting, seed, and depth
@@ -426,13 +433,13 @@ def main(
                 c=0,
                 k=0,
                 alpha=0,
-                lam=FIXED["lambda"],
+                lam=TIE_BREAK_LAMBDA,
                 max_children=n_children,
                 disturbance_dist=make_disturbance_dist(
                     sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas or {}
                 ),
                 k_max=0,
-                environment=env.HolosMulti(**testing_kwargs),
+                environment=env.HolosMulti(**testing_kwargs, obs_drift=obs_drift),
                 model=model,
                 threshold=threshold,
                 percent=True,
@@ -493,7 +500,7 @@ def naive_failure_rate(state_sigmas, sigma_dtheta=SIGMA_DTHETA, m=300, threshold
     """
     _, testing_kwargs = profiles.get_profile(name=PROFILE, max_failed_drums=0)
     out = direct_falsify(
-        environment=env.HolosMulti(**testing_kwargs),
+        environment=env.HolosMulti(**testing_kwargs, obs_drift=OBS_DRIFT),
         model=load_trained_model(MODEL_NAME),
         disturbance_dist=make_disturbance_dist(sigma_dtheta=sigma_dtheta, state_sigmas=state_sigmas),
         m=m,

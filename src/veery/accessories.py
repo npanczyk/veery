@@ -1,6 +1,7 @@
 """Specification checks (ψ) and robustness (ρ), following Kochenderfer et al.,
 Algorithms for Validation (MIT Press, 2026), Ch. 3."""
 
+import time
 import numpy as np
 
 
@@ -49,7 +50,7 @@ def robustness(actual, desired, threshold, percent=True):
 
 
 class CostTracker:
-    """Counts the computational cost of a falsification run. Algorithms update the attributes directly, and vars(cost) gives them as a dict."""
+    """Counts the computational cost of a falsification run. Algorithms update the counters directly, call start() and stop() around the search loop, and as_dict() gives the results as a dict."""
 
     def __init__(self):
         self.env_steps = 0  # calls to environment.step
@@ -57,6 +58,20 @@ class CostTracker:
         self.wall_time_s = 0.0  # time spent in the search loop
         self.n_failures = 0  # number of failures found
         self.first_failure_steps = None  # env_steps when the first failure was found
+        self.first_failure_time_s = None  # seconds into the search loop when the first failure was found
+        self._t0 = None  # perf_counter at start()
+
+    def start(self):
+        """Starts the clock for wall_time_s and first_failure_time_s."""
+        self._t0 = time.perf_counter()
+
+    def elapsed(self):
+        """Seconds since start(), or 0 if it hasn't been called."""
+        return 0.0 if self._t0 is None else time.perf_counter() - self._t0
+
+    def stop(self):
+        """Sets wall_time_s to the time since start()."""
+        self.wall_time_s = self.elapsed()
 
     def record_failure(self):
         """Marks a failure.
@@ -67,7 +82,12 @@ class CostTracker:
         self.n_failures += 1
         if self.first_failure_steps is None:
             self.first_failure_steps = self.env_steps
+            self.first_failure_time_s = self.elapsed()
         return self.env_steps
+
+    def as_dict(self):
+        """The cost counters as a dict, without the private clock."""
+        return {k: v for k, v in vars(self).items() if not k.startswith("_")}
 
 
 def rollout_from_snapshot(
