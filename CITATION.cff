@@ -5,7 +5,8 @@ type: software
 authors:
   - family-names: Panczyk
     given-names: Nataly
-version: 0.1.0a1
+version: 0.1.0
+date-released: "2026-12-07"
 license: MIT
 repository-code: "https://github.com/npanczyk/veery"
 keywords:

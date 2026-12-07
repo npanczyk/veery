@@ -6,7 +6,7 @@ In addition to naive sampling, veery provides a targeted search for failures cau
 
 The main case study is an RL controller for the Holos-Quad microreactor (based on the model from [Tunkle et al., 2025](https://doi.org/10.1016/j.ecmx.2025.101090)). We include a simpler inverted pendulum example for demonstration purposes. The falsification framework defined in this repo is based on that defined in *Algorithms for Validation* by [Kochenderfer et al.](https://algorithmsbook.com/validation/).
 
-> **Status:** early alpha. The API may change between releases.
+> **Status:** pre-1.0. The API may still change between minor releases.
 
 ## Installation
 
@@ -127,7 +127,7 @@ Each new node's score is Q minus λ·log-likelihood of its disturbance. Q combin
 
 ## Examples
 
-- **[`experiments/holos/`](https://github.com/npanczyk/veery/tree/main/experiments/holos)**: Holos-Quad microreactor. Gym environment (`HolosMulti`), point-kinetics model, power profiles, and SB3 training (`python train.py`). Demo in `holos_tutorial.ipynb`.
+- **[`experiments/holos/`](https://github.com/npanczyk/veery/tree/main/experiments/holos)**: Holos-Quad microreactor. Gym environment (`HolosMulti`), point-kinetics model, power profiles, and SB3 training (`python train.py`). Demo in `holos_tutorial.ipynb`. To reproduce the paper's naive sampling vs. MCTS comparison, see [`MC27_RESULTS.md`](experiments/holos/MC27_RESULTS.md).
 - **[`experiments/inverted_pendulum/`](https://github.com/npanczyk/veery/tree/main/experiments/inverted_pendulum)**: inverted pendulum with a proportional controller. Demo in `pendulum_tutorial.ipynb`.
 
 Experiments should be run from inside their own folder to properly manage imports.
