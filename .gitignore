@@ -216,7 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-*.pdf
 
 /workflow/scripts/run_histories
 
